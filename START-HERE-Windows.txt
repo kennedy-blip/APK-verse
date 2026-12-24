@@ -1,0 +1,51 @@
+APKverse — Windows start here (read this inside the project folder)
+====================================================================
+
+IMPORTANT: setup.ps1 / run.ps1 only exist INSIDE this project folder.
+If PowerShell says "not recognized", you are in the wrong folder.
+You should see files like: setup.ps1, run.ps1, run.bat, README.md
+in the folder where you type the commands.
+
+STEP 1 — Get into this folder in PowerShell
+--------------------------------------------
+Example (adjust if you extracted the ZIP somewhere else):
+
+    cd C:\Users\user\APK-verse
+
+Check you are in the right place:
+
+    dir setup.ps1, run.ps1, run.bat
+
+You must see those three files listed. If not, cd to the folder that has them.
+
+STEP 2 — One-time setup
+-----------------------
+If double-clicking is easier: skip to Step 3 — run.bat does the setup
+automatically on first run.
+
+In PowerShell (this also bypasses the script execution-policy block):
+
+    powershell -ExecutionPolicy Bypass -File .\setup.ps1
+
+Before this, Python 3.11+ must be installed from python.org
+(tick "Add python.exe to PATH" during install).
+
+STEP 3 — Run APKverse
+---------------------
+Double-click:  run.bat
+— or in PowerShell:
+
+    powershell -ExecutionPolicy Bypass -File .\run.ps1
+
+Your browser should open http://localhost:8799
+Keep the PowerShell window open while using APKverse. Ctrl+C stops it.
+
+STEP 4 — In APKverse
+--------------------
+1. Right panel: Start emulator (AVD name: apkverse). Wait ~1-3 min first boot.
+2. Click the refresh (↻) next to Device until emulator-5554 appears.
+3. (Optional, for the phone screen) start ws-scrcpy-plus per README, then
+   press "Connect stream".
+4. Drop APK files onto the Library panel, then Install → Launch app.
+
+Problems? Copy the exact red error text from PowerShell and paste it back.
