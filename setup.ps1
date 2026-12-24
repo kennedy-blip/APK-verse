@@ -72,6 +72,23 @@ $sdkmanager = "$binDir\sdkmanager.bat"
 $avdmanager = "$binDir\avdmanager.bat"
 
 # 4a. Android command-line tools (sdkmanager) if missing.
+# Self-heal a previously mis-extracted copy nested one level too deep
+# (...latest\cmdline-tools\bin\sdkmanager.bat) without re-downloading.
+if (-not (Test-Path $sdkmanager) -and (Test-Path "$sdk\cmdline-tools")) {
+    try {
+        $nested = Get-ChildItem -Path "$sdk\cmdline-tools" -Recurse -Filter "sdkmanager.bat" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($nested -and $nested.FullName -ne $sdkmanager) {
+            $nestedCmdline = Split-Path (Split-Path $nested.FullName)
+            $intendedLatest = Split-Path $nestedCmdline
+            $tmpMove = "$env:TEMP\apkverse-cmdtools-move"
+            if (Test-Path $tmpMove) { Remove-Item -Recurse -Force $tmpMove }
+            Move-Item -Force $nestedCmdline $tmpMove
+            if (Test-Path $intendedLatest) { Remove-Item -Recurse -Force $intendedLatest }
+            Move-Item -Force $tmpMove $intendedLatest
+            Write-Host "Repaired command-line tools layout."
+        }
+    } catch { Warn "Command-line tools repair failed: $_" }
+}
 if (-not (Test-Path $sdkmanager)) {
     try {
         $toolsZip = "$env:TEMP\commandlinetools-win.zip"
@@ -81,8 +98,9 @@ if (-not (Test-Path $sdkmanager)) {
         Expand-Archive -Path $toolsZip -DestinationPath $toolsExtract -Force
         $foundCmdline = Get-ChildItem -Path $toolsExtract -Recurse -Filter "sdkmanager.bat" | Select-Object -First 1
         if (-not $foundCmdline) { throw "sdkmanager.bat not found after extract" }
-        # Layout in the zip: cmdline-tools/ -> move it to <sdk>\cmdline-tools\latest
-        $srcCmdline = Split-Path (Split-Path (Split-Path $foundCmdline.FullName))
+        # Zip layout: cmdline-tools\bin\sdkmanager.bat -> the "cmdline-tools"
+        # folder itself is two levels above the file; move THAT to ...\latest.
+        $srcCmdline = Split-Path (Split-Path $foundCmdline.FullName)
         New-Item -ItemType Directory -Force -Path "$sdk\cmdline-tools" | Out-Null
         if (Test-Path "$sdk\cmdline-tools\latest") { Remove-Item -Recurse -Force "$sdk\cmdline-tools\latest" }
         Move-Item -Force $srcCmdline "$sdk\cmdline-tools\latest"
@@ -156,7 +174,10 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
         } catch { Warn "AVD creation hit a snag: $_" }
     }
 } else {
-    Write-Host "Automatic emulator install unavailable (missing sdkmanager or Java)."
+    Write-Host "Automatic emulator install unavailable."
+    Write-Host "  sdkmanager path: $sdkmanager"
+    Write-Host "  sdkmanager exists: $(Test-Path $sdkmanager)"
+    Write-Host "  JAVA_HOME: $javaHome"
     Write-Host "Fallback - do this once in Android Studio (free):"
     Write-Host "  1. Install from https://developer.android.com/studio"
     Write-Host "  2. SDK Manager: Android Emulator, Platform-Tools, system image Android 15 (API 35) Google Play x86_64"
