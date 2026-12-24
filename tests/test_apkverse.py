@@ -1,0 +1,200 @@
+"""Unit + API tests. Run: python -m unittest discover -s tests -v
+(API tests need httpx + fastapi TestClient: pip install -r requirements-dev.txt)
+"""
+
+import io
+import os
+import struct
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+# Isolate API test data before importing the app.
+_TMP = tempfile.mkdtemp(prefix="apkverse-test-")
+os.environ["APKVERSE_DATA"] = _TMP
+
+from apkverse.apkanalyzer import analyse_bytes, parse_axml  # noqa: E402
+
+
+# ── Build a minimal binary AndroidManifest.xml ─────────────────────────────
+STRINGS = [
+    "manifest",                 # 0
+    "uses-sdk",                 # 1
+    "uses-permission",          # 2
+    "application",              # 3
+    "activity",                 # 4
+    "package",                  # 5
+    "minSdkVersion",            # 6
+    "targetSdkVersion",         # 7
+    "name",                     # 8
+    "com.example.trial",        # 9
+    "android.permission.INTERNET",  # 10
+    "Trial App",                # 11
+]
+
+
+def _pad4(b: bytes) -> bytes:
+    return b + b"\x00" * (-len(b) % 4)
+
+
+def build_axml() -> bytes:
+    # String pool (UTF-16LE)
+    encoded = []
+    for s in STRINGS:
+        raw = struct.pack("<H", len(s)) + s.encode("utf-16-le") + b"\x00\x00"
+        encoded.append(_pad4(raw))
+    offsets = []
+    pos = 0
+    for e in encoded:
+        offsets.append(pos)
+        pos += len(e)
+    strings_start = 28 + 4 * len(STRINGS)
+    pool_size = strings_start + pos
+    # ResChunk_header (type, headerSize, chunkSize) + string-pool fields
+    # (stringCount, styleCount, flags=0=UTF-16, stringsStart, stylesStart=0) = 28 bytes.
+    pool = struct.pack("<HHI", 0x0001, 28, pool_size)
+    pool += struct.pack("<IIIII", len(STRINGS), 0, 0, strings_start, 0)
+    pool += b"".join(struct.pack("<I", o) for o in offsets)
+    pool += b"".join(encoded)
+
+    def attr(name_idx, raw_idx, dtype, dval):
+        # ns, name, rawValue, typed(size,res0,type,data)
+        return struct.pack("<IIIHBBI", 0xFFFFFFFF, name_idx, raw_idx, 8, 0, dtype, dval)
+
+    def start_elem(name_idx, attrs):
+        body = struct.pack("<II", 0, 0xFFFFFFFF)  # lineNumber, comment
+        attr_ext = struct.pack("<IIHHHHHH", 0xFFFFFFFF, name_idx, 20, 20, len(attrs), 0, 0, 0)
+        chunk_size = 8 + len(body) + len(attr_ext) + 20 * len(attrs)
+        header = struct.pack("<HHI", 0x0102, 16 + 20, chunk_size)
+        return header + body + attr_ext + b"".join(attrs)
+
+    chunks = [
+        start_elem(0, [attr(5, 9, 0x03, 9)]),                                   # manifest
+        start_elem(1, [attr(6, 0xFFFFFFFF, 0x10, 26),                           # uses-sdk
+                       attr(7, 0xFFFFFFFF, 0x10, 35)]),
+        start_elem(2, [attr(8, 10, 0x03, 10)]),                                 # permission
+        start_elem(3, [attr(8, 11, 0x03, 11)]),                                 # application label
+        start_elem(4, []),                                                      # activity
+    ]
+    payload = pool + b"".join(chunks)
+    return struct.pack("<II", 0x00080003, 8 + len(payload)) + payload
+
+
+def make_apk(abis=("arm64-v8a",), gms=True, manifest=None) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("AndroidManifest.xml", manifest if manifest is not None else build_axml())
+        dex = b"dex\n035\x00" + (b"Lcom/google/android/gms/places/Place;" if gms else b"hello")
+        zf.writestr("classes.dex", dex)
+        for abi in abis:
+            zf.writestr(f"lib/{abi}/libnative.so", b"\x7fELF fake")
+    return buf.getvalue()
+
+
+class TestAxml(unittest.TestCase):
+    def test_parse_manifest(self):
+        m = parse_axml(build_axml())
+        self.assertIsNone(m["parse_error"], m)
+        self.assertEqual(m["package"], "com.example.trial")
+        self.assertEqual(m["min_sdk"], 26)
+        self.assertEqual(m["target_sdk"], 35)
+        self.assertEqual(m["permissions"], ["android.permission.INTERNET"])
+        self.assertEqual(m["activities"], 1)
+
+    def test_non_binary_manifest_is_graceful(self):
+        m = parse_axml(b"<manifest package='x'/>")
+        self.assertIsNotNone(m["parse_error"])
+        self.assertIsNone(m["package"])
+
+
+class TestAnalyzer(unittest.TestCase):
+    def test_arm64_gms_apk(self):
+        info = analyse_bytes(make_apk(), "trial.apk")
+        self.assertEqual(info.container, "apk")
+        self.assertEqual(info.manifest["package"], "com.example.trial")
+        self.assertIn("arm64-v8a", info.abis)
+        self.assertTrue(info.likely_gms)
+        self.assertEqual(info.compatibility, "needs_translation")
+
+    def test_x86_native_apk(self):
+        info = analyse_bytes(make_apk(abis=("x86_64",), gms=False), "x.apk")
+        self.assertEqual(info.compatibility, "native_x86_64")
+        self.assertFalse(info.likely_gms)
+
+    def test_pure_java_apk_portable(self):
+        info = analyse_bytes(make_apk(abis=(), gms=False), "pure.apk")
+        self.assertEqual(info.compatibility, "portable")
+
+    def test_32bit_only(self):
+        info = analyse_bytes(make_apk(abis=("armeabi-v7a",), gms=False), "old.apk")
+        self.assertEqual(info.compatibility, "legacy_32bit")
+
+    def test_split_bundle(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("base.apk", make_apk())
+            zf.writestr("split_config.arm64_v8a.apk", make_apk())
+            zf.writestr("split_config.x86_64.apk", make_apk(abis=("x86_64",), gms=False))
+        info = analyse_bytes(buf.getvalue(), "game.apks")
+        self.assertEqual(info.container, "apks")
+        self.assertEqual(len(info.splits), 3)
+        self.assertEqual(info.manifest["package"], "com.example.trial")
+
+
+class TestApi(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from fastapi.testclient import TestClient
+        from apkverse.main import app
+        cls.client = TestClient(app)
+
+    def test_health_and_system(self):
+        c = self.client
+        self.assertTrue(c.get("/api/health").json()["ok"])
+        sysinfo = c.get("/api/system").json()
+        self.assertIn("tools", sysinfo)
+        self.assertIn("virtualization", sysinfo)
+        self.assertEqual(c.get("/").status_code, 200)
+
+    def test_upload_install_launch_flow_without_device(self):
+        c = self.client
+        apk = make_apk()
+        r = c.post("/api/apps/upload", files={"file": ("trial.apk", io.BytesIO(apk), "application/vnd.android.package-archive")})
+        self.assertEqual(r.status_code, 200, r.text)
+        app_rec = r.json()["app"]
+        self.assertEqual(app_rec["package"], "com.example.trial")
+        self.assertEqual(app_rec["compatibility"], "needs_translation")
+        self.assertEqual(app_rec["min_sdk"], 26)
+        app_id = app_rec["id"]
+
+        # Trial note round-trip.
+        r = c.patch(f"/api/apps/{app_id}", json={"trial_status": "launches", "trial_note": "ok on arm image"})
+        self.assertEqual(r.json()["app"]["trial_status"], "launches")
+
+        # Install/launch with no device must fail gracefully, not 500.
+        r = c.post(f"/api/apps/{app_id}/install", json={})
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.json()["result"]["ok"])
+        r = c.post(f"/api/apps/{app_id}/launch", json={})
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.json()["result"]["ok"])
+
+        # Settings round-trip + stream url building.
+        r = c.post("/api/settings", json={"stream_url": "http://localhost:8000/"})
+        self.assertEqual(r.json()["stream_url"], "http://localhost:8000/")
+        r = c.get("/api/stream/url?serial=emulator-5554&package=com.example.trial")
+        self.assertEqual(r.json()["url"], "http://localhost:8000/emulator-5554/com.example.trial")
+
+        # Delete.
+        r = c.request("DELETE", f"/api/apps/{app_id}")
+        self.assertTrue(r.json()["ok"])
+        self.assertNotIn(app_id, [a["id"] for a in c.get("/api/apps").json()["apps"]])
+
+    def test_upload_rejects_bad_type(self):
+        r = self.client.post("/api/apps/upload", files={"file": ("notes.txt", io.BytesIO(b"hi"), "text/plain")})
+        self.assertEqual(r.status_code, 422)
+
+
+if __name__ == "__main__":
+    unittest.main()
