@@ -1,6 +1,9 @@
 # APKverse setup for Windows 11 (private, local use).
 # Safe to re-run. Creates .venv, installs Python deps, downloads platform-tools,
-# and attempts emulator + Play image + AVD creation when SDK tools are present.
+# then automates the emulator stack: Android command-line tools + a portable
+# JDK 21 (only if Java is missing) + Emulator + API 35 Google Play x86_64 image
+# + an AVD named "apkverse". First run downloads roughly 2 GB - keep the
+# window open until it finishes.
 # NOTE: keep this file pure ASCII - Windows PowerShell 5.1 misreads UTF-8.
 $ErrorActionPreference = "Continue"
 Set-Location -Path $PSScriptRoot
@@ -40,56 +43,132 @@ if (-not (Test-Path ".venv\Scripts\python.exe")) {
 & .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
 Say "3/4 Android SDK tools (adb / emulator)"
+$sdkHome = "$env:LOCALAPPDATA\APKverse\android-sdk"
 $sdkDirs = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT,
     "$env:LOCALAPPDATA\Android\Sdk",
-    "$env:LOCALAPPDATA\APKverse\android-sdk") | Where-Object { $_ }
+    $sdkHome) | Where-Object { $_ }
 $sdk = $sdkDirs | Where-Object { Test-Path (Join-Path $_ "platform-tools\adb.exe") } | Select-Object -First 1
+if (-not $sdk) { $sdk = $sdkHome }
 
-if (-not $sdk) {
-    $dest = "$env:LOCALAPPDATA\APKverse\android-sdk"
-    $zip  = "$env:TEMP\platform-tools-latest-windows.zip"
+if (-not (Test-Path (Join-Path $sdk "platform-tools\adb.exe"))) {
+    $zip = "$env:TEMP\platform-tools-latest-windows.zip"
     try {
-        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        New-Item -ItemType Directory -Force -Path $sdk | Out-Null
         Write-Host "Downloading platform-tools from Google..."
-        Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $zip
+        Invoke-WebRequest -UseBasicParsing -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $zip
         Expand-Archive -Path $zip -DestinationPath "$env:TEMP\apkverse-sdk-tmp" -Force
-        Copy-Item -Recurse -Force "$env:TEMP\apkverse-sdk-tmp\platform-tools\*" $dest
-        $sdk = $dest
-        Write-Host "platform-tools installed to $dest"
+        New-Item -ItemType Directory -Force -Path "$sdk\platform-tools" | Out-Null
+        Copy-Item -Recurse -Force "$env:TEMP\apkverse-sdk-tmp\platform-tools\*" "$sdk\platform-tools"
+        Write-Host "platform-tools installed to $sdk\platform-tools"
     } catch { Warn "platform-tools download failed: $_" }
+} else {
+    Write-Host "SDK found: $sdk"
 }
-if ($sdk) { Write-Host "SDK found: $sdk" } else { Warn "No SDK found yet - install Android Studio (below) or re-run setup." }
 
-$sdkmanager = $null
-foreach ($d in $sdkDirs) {
-    if ($d -and (Test-Path "$d\cmdline-tools\latest\bin\sdkmanager.bat")) { $sdkmanager = "$d\cmdline-tools\latest\bin\sdkmanager.bat"; break }
-}
+Say "4/4 Emulator stack (command-line tools + JDK if needed + emulator + image + AVD)"
 $image = "system-images;android-35;google_apis_playstore;x86_64"
-if ($sdkmanager) {
-    Say "4/4 Emulator package + system image + AVD apkverse (may take a few minutes)"
+$binDir = "$sdk\cmdline-tools\latest\bin"
+$sdkmanager = "$binDir\sdkmanager.bat"
+$avdmanager = "$binDir\avdmanager.bat"
+
+# 4a. Android command-line tools (sdkmanager) if missing.
+if (-not (Test-Path $sdkmanager)) {
     try {
-        & $sdkmanager "emulator" "platform-tools" $image
-        $avdmanager = Join-Path ([System.IO.Path]::GetDirectoryName($sdkmanager)) "avdmanager.bat"
-        if (Test-Path $avdmanager) {
+        $toolsZip = "$env:TEMP\commandlinetools-win.zip"
+        $toolsExtract = "$env:TEMP\apkverse-cmdtools"
+        Write-Host "Downloading Android command-line tools (about 130 MB)..."
+        Invoke-WebRequest -UseBasicParsing -Uri "https://dl.google.com/android/repository/commandlinetools-win-11076708_latest.zip" -OutFile $toolsZip
+        Expand-Archive -Path $toolsZip -DestinationPath $toolsExtract -Force
+        $foundCmdline = Get-ChildItem -Path $toolsExtract -Recurse -Filter "sdkmanager.bat" | Select-Object -First 1
+        if (-not $foundCmdline) { throw "sdkmanager.bat not found after extract" }
+        # Layout in the zip: cmdline-tools/ -> move it to <sdk>\cmdline-tools\latest
+        $srcCmdline = Split-Path (Split-Path (Split-Path $foundCmdline.FullName))
+        New-Item -ItemType Directory -Force -Path "$sdk\cmdline-tools" | Out-Null
+        if (Test-Path "$sdk\cmdline-tools\latest") { Remove-Item -Recurse -Force "$sdk\cmdline-tools\latest" }
+        Move-Item -Force $srcCmdline "$sdk\cmdline-tools\latest"
+        Write-Host "Command-line tools installed."
+    } catch {
+        Warn "Command-line tools download failed: $_"
+        $sdkmanager = $null
+    }
+}
+
+# 4b. Java 17+ for sdkmanager/avdmanager (portable JDK 21 download if missing).
+function Find-JavaHome {
+    if ($env:JAVA_HOME -and (Test-Path "$env:JAVA_HOME\bin\java.exe")) { return $env:JAVA_HOME }
+    try {
+        $verOut = & java -version 2>&1 | Select-Object -First 1
+        if ($verOut -match '"(\d+)') {
+            $major = [int]$Matches[1]
+            if ($major -eq 1) { $major = 8 }
+            if ($major -ge 17) {
+                $javaExe = (Get-Command java).Source
+                return (Split-Path (Split-Path $javaExe))
+            }
+        }
+    } catch {}
+    return $null
+}
+
+$javaHome = Find-JavaHome
+if (-not $javaHome -and $sdkmanager -and (Test-Path $sdkmanager)) {
+    $jdkDest = "$env:LOCALAPPDATA\APKverse\jdk-21"
+    if (Test-Path "$jdkDest\bin\java.exe") {
+        $javaHome = $jdkDest
+    } else {
+        try {
+            $jdkZip = "$env:TEMP\jdk21.zip"
+            $jdkExtract = "$env:TEMP\apkverse-jdk"
+            Write-Host "No Java 17+ found. Downloading portable Temurin JDK 21 (about 200 MB)..."
+            Invoke-WebRequest -UseBasicParsing -Uri "https://api.adoptium.net/v3/binary/latest/21/ga/windows/x64/jdk/hotspot/normal/eclipse" -OutFile $jdkZip
+            Expand-Archive -Path $jdkZip -DestinationPath $jdkExtract -Force
+            $javaExeFound = Get-ChildItem -Path $jdkExtract -Recurse -Filter "java.exe" | Where-Object { $_.FullName -match "\\bin\\java\.exe$" } | Select-Object -First 1
+            if (-not $javaExeFound) { throw "java.exe not found after JDK extract" }
+            $extractedHome = Split-Path (Split-Path $javaExeFound.FullName)
+            if (Test-Path $jdkDest) { Remove-Item -Recurse -Force $jdkDest }
+            Move-Item -Force $extractedHome $jdkDest
+            $javaHome = $jdkDest
+            Write-Host "JDK 21 installed to $jdkDest"
+        } catch { Warn "JDK download failed: $_" }
+    }
+}
+if ($javaHome) { $env:JAVA_HOME = $javaHome; Write-Host "JAVA_HOME = $javaHome" }
+
+# 4c. Licenses + packages + AVD.
+$emuExe = "$sdk\emulator\emulator.exe"
+if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
+    Say "4c/4 Installing emulator packages (this is the big download - keep window open)"
+    try {
+        $answers = [string]::Join([Environment]::NewLine, (1..100 | ForEach-Object { "y" }))
+        $answers | & $sdkmanager --sdk_root=$sdk --licenses
+        & $sdkmanager --sdk_root=$sdk "emulator" "platform-tools" $image
+    } catch { Warn "sdkmanager install hit a snag: $_" }
+
+    if ((Test-Path $avdmanager) -and (Test-Path $emuExe)) {
+        try {
             $existing = & $avdmanager list avd 2>$null | Select-String "apkverse"
             if (-not $existing) {
+                Write-Host "Creating AVD 'apkverse' (Pixel 6, API 35 Google Play x86_64)..."
                 "no" | & $avdmanager create avd -n apkverse -k $image -d "pixel_6" --force
+            } else {
+                Write-Host "AVD 'apkverse' already exists."
             }
-            Write-Host "AVD apkverse ready (or already existed)."
-        }
-    } catch { Warn "Automatic emulator/AVD setup hit a snag: $_" }
+        } catch { Warn "AVD creation hit a snag: $_" }
+    }
 } else {
-    Say "4/4 Emulator via Android Studio (one-time, free)"
-    Write-Host "No sdkmanager found. Do this once:"
-    Write-Host "  1. Install Android Studio from https://developer.android.com/studio"
-    Write-Host "  2. SDK Manager: install Android Emulator, Android SDK Platform-Tools,"
-    Write-Host "     and system image Android 15 (API 35) Google Play x86_64."
+    Write-Host "Automatic emulator install unavailable (missing sdkmanager or Java)."
+    Write-Host "Fallback - do this once in Android Studio (free):"
+    Write-Host "  1. Install from https://developer.android.com/studio"
+    Write-Host "  2. SDK Manager: Android Emulator, Platform-Tools, system image Android 15 (API 35) Google Play x86_64"
     Write-Host "  3. Device Manager: Create Virtual Device, Pixel 6, API 35 Google Play x86_64, name it apkverse"
-    Write-Host "Then run .\run.ps1"
 }
 
 Say "Done"
-Write-Host "Start APKverse with:  .\run.ps1"
+if (Test-Path $emuExe) {
+    Write-Host "Emulator found. Start APKverse with:  .\run.ps1"
+} else {
+    Write-Host "Emulator not installed yet (see above). After installing, start with:  .\run.ps1"
+}
 Write-Host "Browser streamer (separate terminal, for the phone-in-page view):"
 Write-Host "  git clone https://github.com/EdoardoPauletto/ws-scrcpy-plus.git"
 Write-Host "  cd ws-scrcpy-plus; docker compose up -d --build"
