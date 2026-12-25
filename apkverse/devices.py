@@ -46,22 +46,27 @@ def find_tool(name: str) -> dict:
     found = None
     if env_path and Path(env_path).exists():
         found = Path(env_path)
-    if not found:
-        which = shutil.which(name) or (shutil.which(exe) if exe != name else None)
-        if which:
-            found = Path(which)
-    if not found:
+    def _from_sdk():
         for sdk in _sdk_candidates():
             for sub in (name, f"platform-tools/{name}", f"emulator/{name}"):
                 for cand_name in {sub, sub + ".exe" if platform.system() == "Windows" else sub}:
                     p = sdk / cand_name
                     if p.is_file():
-                        found = p
-                        break
-                if found:
-                    break
-            if found:
-                break
+                        return p
+        return None
+
+    def _from_path():
+        which = shutil.which(name) or (shutil.which(exe) if exe != name else None)
+        return Path(which) if which else None
+
+    if not found:
+        # adb/emulator: prefer the SDK's own copies so the hub's adb server
+        # matches the emulator's bundled adb (a stale PATH adb makes the
+        # device flap to "offline"). scrcpy stays PATH-first (not SDK tool).
+        if name in ("adb", "emulator"):
+            found = _from_sdk() or _from_path()
+        else:
+            found = _from_path() or _from_sdk()
     info = {"name": name, "found": bool(found), "path": str(found) if found else None,
             "version": None, "hint": _hint_for(name)}
     if found and name in ("adb", "emulator", "scrcpy"):
@@ -151,6 +156,23 @@ def _adb(*args, serial=None, timeout=120):
     return _run(cmd, timeout=timeout)
 
 
+def wait_for_boot_completed(serial, timeout=120) -> bool:
+    """Poll until Android reports boot completed. adb shows the device long
+    before the OS is ready; during boot shell commands fail with
+    "device offline" (adbd restarts several times)."""
+    deadline = time.time() + timeout
+    adb = adb_path()
+    while time.time() < deadline:
+        res = _adb("shell", "getprop", "sys.boot_completed", serial=serial, timeout=10)
+        if (res.get("stdout") or "").strip() == "1":
+            return True
+        err = ((res.get("stderr") or "") + (res.get("error") or "")).lower()
+        if adb and "offline" in err:
+            _run([adb, "reconnect"], timeout=10)
+        time.sleep(3)
+    return False
+
+
 def list_installed(serial=None) -> dict:
     serial = resolve_serial(serial)
     if not serial:
@@ -169,6 +191,9 @@ def install_apk(stored_path: Path, serial=None) -> dict:
     serial = resolve_serial(serial)
     if not serial:
         return {"ok": False, "error": "no device connected", "detail": ""}
+    if not wait_for_boot_completed(serial):
+        return {"ok": False, "error": "device not ready (still booting/offline) after 120s",
+                "serial": serial, "detail": "wait for the Android home screen, then retry"}
     name = stored_path.name.lower()
     suffix = stored_path.suffix.lower()
     if suffix == ".apk":
@@ -254,6 +279,10 @@ def launch_package(package: str, serial=None) -> dict:
     serial = resolve_serial(serial)
     if not serial:
         return {"ok": False, "error": "no device connected"}
+    if not wait_for_boot_completed(serial):
+        return {"ok": False, "error": "device not ready (still booting/offline) after 120s",
+                "serial": serial, "method": None, "component": None,
+                "detail": "wait for the Android home screen, then retry"}
     component = _resolve_launch_component(package, serial)
     if component:
         res = _adb("shell", "am", "start", "-W", "-n", component,
