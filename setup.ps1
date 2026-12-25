@@ -223,11 +223,22 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
         }
         if (-not $imgValid) {
             Write-Host "Installing system image: $cand (about 1-2 GB)..."
+            # Newer sdkmanager shims delegate to the Android CLI, which wants
+            # slash-separated paths (system-images/android-35/...) and splits
+            # on ';'. Classic sdkmanager wants semicolons. Try slash, then ';'.
+            $candSlash = $cand -replace ';', '/'
             try {
-                & $sdkmanager --sdk_root=$sdk $cand
-                Write-Host "sdkmanager image exit code: $LASTEXITCODE"
-            } catch { Warn "Image install hit a snag: $_" }
+                & $sdkmanager --sdk_root=$sdk $candSlash
+                Write-Host "sdkmanager image (slash path) exit code: $LASTEXITCODE"
+            } catch { Warn "Image install (slash path) hit a snag: $_" }
             $imgValid = (Test-Path "$imgDir\build.prop") -and (Test-Path "$imgDir\system.img")
+            if (-not $imgValid) {
+                try {
+                    & $sdkmanager --sdk_root=$sdk $cand
+                    Write-Host "sdkmanager image (semicolon path) exit code: $LASTEXITCODE"
+                } catch { Warn "Image install (semicolon path) hit a snag: $_" }
+                $imgValid = (Test-Path "$imgDir\build.prop") -and (Test-Path "$imgDir\system.img")
+            }
         }
         if ($imgValid) { $chosenImage = $cand; break }
         Warn "Image not available/installed: $cand"
@@ -243,9 +254,15 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
         if (-not (Test-Path "$sdk\platforms\$imgApi")) {
             Write-Host "Installing platform package: platforms;$imgApi ..."
             try {
-                & $sdkmanager --sdk_root=$sdk "platforms;$imgApi"
-                Write-Host "sdkmanager platform exit code: $LASTEXITCODE"
-            } catch { Warn "Platform install hit a snag: $_" }
+                & $sdkmanager --sdk_root=$sdk "platforms/$imgApi"
+                Write-Host "sdkmanager platform (slash path) exit code: $LASTEXITCODE"
+            } catch { Warn "Platform install (slash path) hit a snag: $_" }
+            if (-not (Test-Path "$sdk\platforms\$imgApi")) {
+                try {
+                    & $sdkmanager --sdk_root=$sdk "platforms;$imgApi"
+                    Write-Host "sdkmanager platform (semicolon path) exit code: $LASTEXITCODE"
+                } catch { Warn "Platform install (semicolon path) hit a snag: $_" }
+            }
         }
     }
 
