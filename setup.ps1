@@ -169,6 +169,28 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
         Remove-Item -Recurse -Force "$sdk\emulator-2" -ErrorAction SilentlyContinue
     }
 
+    # Self-update the command-line tools: the zip we download (a fixed older
+    # build) cannot read current package metadata - it reports nothing
+    # installed and side-installs duplicates (latest-2, emulator-2, ...).
+    # Updating via sdkmanager itself lands in cmdline-tools\latest-2; we then
+    # normalize it back to ...\latest so the paths above stay valid.
+    try {
+        Write-Host "Updating Android command-line tools to current version (one-time, about 130 MB)..."
+        & $sdkmanager --sdk_root=$sdk "cmdline-tools;latest"
+        Write-Host "sdkmanager cmdline-tools update exit code: $LASTEXITCODE"
+    } catch { Warn "Command-line tools self-update hit a snag: $_" }
+    $latest2Dir = "$sdk\cmdline-tools\latest-2"
+    if ((Test-Path "$latest2Dir\bin\sdkmanager.bat") -and (Test-Path "$latest2Dir\bin\avdmanager.bat")) {
+        Remove-Item -Recurse -Force "$sdk\cmdline-tools\latest" -ErrorAction SilentlyContinue
+        Move-Item -Force $latest2Dir "$sdk\cmdline-tools\latest"
+        $sdkmanager = "$sdk\cmdline-tools\latest\bin\sdkmanager.bat"
+        $avdmanager = "$sdk\cmdline-tools\latest\bin\avdmanager.bat"
+        Write-Host "Command-line tools updated and normalized to cmdline-tools\latest."
+    }
+    # Clear the stale package index; the tools rebuild it on demand. A corrupt
+    # index left by interrupted installs can make packages look uninstalled.
+    Remove-Item "$sdk\.knownPackages" -Force -ErrorAction SilentlyContinue
+
     try {
         $answers = [string]::Join([Environment]::NewLine, (1..100 | ForEach-Object { "y" }))
         $answers | & $sdkmanager --sdk_root=$sdk --licenses
@@ -213,6 +235,20 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
     if ($chosenImage) { $image = $chosenImage; Write-Host "System image ready: $image" }
     else { Warn "No system image could be installed - see sdkmanager output above." }
 
+    # avdmanager derives its target list from the platform package. Without
+    # platforms;android-XX installed it reports no targets and rejects the
+    # (perfectly valid) system image with "Valid system image paths are: null".
+    if ($chosenImage) {
+        $imgApi = ($chosenImage -split ";")[1]
+        if (-not (Test-Path "$sdk\platforms\$imgApi")) {
+            Write-Host "Installing platform package: platforms;$imgApi ..."
+            try {
+                & $sdkmanager --sdk_root=$sdk "platforms;$imgApi"
+                Write-Host "sdkmanager platform exit code: $LASTEXITCODE"
+            } catch { Warn "Platform install hit a snag: $_" }
+        }
+    }
+
     if ((Test-Path $avdmanager) -and (Test-Path $emuExe) -and $chosenImage) {
         try {
             $avdConfig = Join-Path $env:USERPROFILE ".android\avd\apkverse.avd\config.ini"
@@ -225,6 +261,68 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
                 Write-Host "Creating AVD 'apkverse' (Pixel 6, $image)..."
                 "no" | & $avdmanager create avd -n apkverse -k $image -d "pixel_6" --force
                 Write-Host "avdmanager exit code: $LASTEXITCODE"
+                if (-not (Test-Path $avdConfig)) {
+                    # Fallback: avdmanager refused a valid image (seen in the
+                    # wild with newer tool versions). An AVD is just config.ini
+                    # + apkverse.ini - write them directly (Pixel 6 profile,
+                    # 2 cores / 2048 MB RAM to stay light on a dual-core PC).
+                    Warn "avdmanager did not create the AVD - writing config.ini manually."
+                    $mp = $image -split ";"
+                    $imgFwd = (($sdk -replace '\\','/') + "/system-images/" + $mp[1] + "/" + $mp[2] + "/" + $mp[3] + "/")
+                    $tagDisplay = "Google APIs"
+                    $playEnabled = "false"
+                    if ($mp[2] -match 'playstore') { $tagDisplay = "Google Play"; $playEnabled = "true" }
+                    $cfgLines = @(
+                        "avd.ini.encoding=UTF-8",
+                        "AvdId=apkverse",
+                        "PlayStore.enabled=$playEnabled",
+                        "abi.type=x86_64",
+                        "avd.ini.displayname=APKverse",
+                        "disk.dataPartition.size=6442450944",
+                        "fastboot.chosenSnapshotFile=",
+                        "fastboot.forceColdBoot=no",
+                        "fastboot.forceFastBoot=yes",
+                        "hw.accelerometer=yes",
+                        "hw.audioInput=yes",
+                        "hw.audioOutput=yes",
+                        "hw.battery=yes",
+                        "hw.camera.back=virtualscene",
+                        "hw.camera.front=emulated",
+                        "hw.cpu.arch=x86_64",
+                        "hw.cpu.ncore=2",
+                        "hw.dPad=no",
+                        "hw.device.manufacturer=Google",
+                        "hw.device.name=pixel_6",
+                        "hw.gps=yes",
+                        "hw.gpu.enabled=yes",
+                        "hw.gpu.mode=auto",
+                        "hw.keyboard=yes",
+                        "hw.lcd.density=420",
+                        "hw.mainKeys=no",
+                        "hw.ramSize=2048",
+                        "hw.screen.height=2400",
+                        "hw.screen.width=1080",
+                        "hw.sensors.orientation=yes",
+                        "hw.sensors.proximity=yes",
+                        "hw.trackBall=no",
+                        "image.sysdir.1=$imgFwd",
+                        "net.network.speed=full",
+                        "net.latency=none",
+                        "tag.display=$tagDisplay",
+                        "tag.id=$($mp[2])",
+                        "target=$($mp[1])"
+                    )
+                    New-Item -ItemType Directory -Force -Path $avdPartial | Out-Null
+                    $cfgLines | Set-Content $avdConfig -Encoding ascii
+                    $iniLines = @(
+                        "avd.ini.encoding=UTF-8",
+                        "path=$avdPartial",
+                        "path.rel=avd\apkverse.avd",
+                        "target=$($mp[1])"
+                    )
+                    $iniLines | Set-Content (Join-Path $env:USERPROFILE ".android\avd\apkverse.ini") -Encoding ascii
+                    Write-Host "AVD 'apkverse' written manually."
+                }
             } else {
                 Write-Host "AVD 'apkverse' already exists."
             }
@@ -243,7 +341,7 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
 
 Say "Done"
 $avdDir = Join-Path $env:USERPROFILE ".android\avd\apkverse.avd"
-if ((Test-Path $emuExe) -and (Test-Path $avdDir)) {
+if ((Test-Path $emuExe) -and (Test-Path "$avdDir\config.ini")) {
     Write-Host "Emulator + AVD apkverse ready. Start APKverse with:  .\run.ps1"
 } elseif (Test-Path $emuExe) {
     Write-Host "Emulator binary installed but AVD apkverse is missing (see warnings above)."
