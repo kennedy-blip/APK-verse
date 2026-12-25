@@ -93,7 +93,7 @@ function renderDevices(list) {
   const sel = $("#serialSelect");
   const current = sel.value;
   sel.innerHTML = list.length
-    ? list.map((d) => `<option value="${esc(d.serial)}">${esc(d.serial)}${d.model ? " · " + esc(d.model) : ""}</option>`).join("")
+    ? list.map((d) => `<option value="${esc(d.serial)}">${esc(d.serial)}${d.model ? " · " + esc(d.model) : ""}${d.state && d.state !== "device" ? " (" + esc(d.state) + ")" : ""}</option>`).join("")
     : '<option value="">— none —</option>';
   if (current && list.some((d) => d.serial === current)) sel.value = current;
   updateDeviceChip();
@@ -374,7 +374,12 @@ async function startEmulator() {
       toast(`Emulator starting (pid ${res.pid}). Wait ~30–90s for boot, then Refresh devices.`, "ok", 7000);
       saveSettingsFromForm();
     } else {
-      toast(`Could not start emulator: ${res.error || "unknown error"}`, "bad", 7000);
+      let msg = `Could not start emulator: ${res.error || "unknown error"}`;
+      if (res.log_tail) {
+        const last = res.log_tail.split("\n").filter(Boolean).pop();
+        if (last) msg += ` — ${last}`;
+      }
+      toast(msg, "bad", 9000);
     }
   } catch (err) { toast(err.message, "bad"); }
   btn.disabled = false;

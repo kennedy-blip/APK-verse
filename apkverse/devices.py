@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -116,7 +117,9 @@ def list_devices() -> list:
     devices = []
     for line in (res.get("stdout") or "").splitlines()[1:]:
         parts = line.split()
-        if len(parts) >= 2 and parts[1] == "device":
+        # Include booting ("offline") devices too, so the UI shows progress
+        # instead of nothing until the boot fully completes.
+        if len(parts) >= 2:
             entry = {"serial": parts[0], "state": parts[1], "model": None, "product": None}
             for token in parts[2:]:
                 if token.startswith("model:"):
@@ -131,6 +134,9 @@ def resolve_serial(serial: str | None) -> str | None:
     if serial:
         return serial
     devices = list_devices()
+    ready = [d for d in devices if d.get("state") == "device"]
+    if ready:
+        return ready[0]["serial"]
     return devices[0]["serial"] if devices else None
 
 
@@ -332,26 +338,68 @@ def build_emulator_command(avd_name: str, gpu_mode: str = "auto", cores: int = 2
     return cmd
 
 
+def _emulator_log_path() -> Path:
+    base = os.environ.get("APKVERSE_DATA")
+    root = Path(base) if base else Path(__file__).resolve().parent.parent / "data"
+    return root / "logs" / "emulator.log"
+
+
+def _log_tail(path: Path, lines: int = 15) -> str:
+    try:
+        text = path.read_text(errors="replace").splitlines()
+        return "\n".join(text[-lines:])
+    except Exception:
+        return ""
+
+
+_emulator_log_handle = None
+
+
 def start_emulator(avd_name: str, gpu_mode="auto", cores=2, memory_mb=2048,
                    snapshot=None, headless=True) -> dict:
+    global _emulator_log_handle
     if "emulator" in _processes and _processes["emulator"].poll() is None:
         return {"ok": True, "already_running": True, "pid": _processes["emulator"].pid,
-                "command": _processes["emulator"].args}
+                "command": _processes["emulator"].args, "log": str(_emulator_log_path())}
     try:
         cmd = build_emulator_command(avd_name, gpu_mode, cores, memory_mb, snapshot, headless)
     except FileNotFoundError as exc:
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": str(exc), "log": str(_emulator_log_path())}
+    # Pin SDK roots from the emulator's own location so the child finds the
+    # SDK and AVDs regardless of how/where the hub itself was launched.
+    env = dict(os.environ)
+    emu = emulator_path()
+    if emu:
+        sdk_root = str(Path(emu).resolve().parent.parent)
+        env["ANDROID_SDK_ROOT"] = sdk_root
+        env["ANDROID_HOME"] = sdk_root
+    log_path = _emulator_log_path()
     try:
-        kwargs = {}
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        _emulator_log_handle = open(log_path, "ab")
+        out_target = _emulator_log_handle
+    except Exception:
+        out_target = subprocess.DEVNULL
+    try:
+        kwargs = {"env": env}
         if platform.system() == "Windows":
             kwargs["creationflags"] = _CREATE_NO_WINDOW
         else:
             kwargs["start_new_session"] = True
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+        proc = subprocess.Popen(cmd, stdout=out_target, stderr=subprocess.STDOUT, **kwargs)
     except Exception as exc:
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "command": cmd}
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "command": cmd,
+                "log": str(log_path)}
     _processes["emulator"] = proc
-    return {"ok": True, "already_running": False, "pid": proc.pid, "command": cmd}
+    # Give it a moment: report instant exits (bad AVD name, missing hardware
+    # acceleration, GPU init failure) with the tail of the emulator's log
+    # instead of silently swallowing them (the old DEVNULL behaviour).
+    time.sleep(2)
+    if proc.poll() is not None:
+        return {"ok": False, "error": f"emulator exited immediately (code {proc.returncode})",
+                "command": cmd, "log": str(log_path), "log_tail": _log_tail(log_path)}
+    return {"ok": True, "already_running": False, "pid": proc.pid, "command": cmd,
+            "log": str(log_path)}
 
 
 def launch_scrcpy(serial=None, package: str | None = None, max_size: int = 1024) -> dict:

@@ -45,7 +45,7 @@ DEFAULT_SETTINGS = {
     "gpu_mode": "auto",
     "emulator_cores": "2",
     "emulator_memory": "2048",
-    "headless": "true",
+    "headless": "false",
 }
 
 app = FastAPI(title="APKverse (private)", version="0.1.0")
