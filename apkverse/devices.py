@@ -234,17 +234,41 @@ def _last_line(res: dict) -> str:
     return lines[-1] if lines else (res.get("error") or "")
 
 
+def _resolve_launch_component(package: str, serial) -> str | None:
+    """Resolve the MAIN/LAUNCHER activity, falling back to LEANBACK_LAUNCHER
+    (Android TV apps declare only the leanback category, so a plain
+    LAUNCHER monkey launch finds nothing to start)."""
+    for cat in ("android.intent.category.LAUNCHER",
+                "android.intent.category.LEANBACK_LAUNCHER"):
+        res = _adb("shell", "cmd", "package", "resolve-activity", "--brief",
+                   "-a", "android.intent.action.MAIN", "-c", cat, package,
+                   serial=serial, timeout=30)
+        out = (res.get("stdout") or "") + (res.get("stderr") or "")
+        matches = re.findall(r"[\w.]+/[\w.$]+", out)
+        if matches:  # --brief prints the component as its own final line
+            return matches[-1]
+    return None
+
+
 def launch_package(package: str, serial=None) -> dict:
     serial = resolve_serial(serial)
     if not serial:
         return {"ok": False, "error": "no device connected"}
-    # monkey resolves the launcher activity without us knowing its class name.
+    component = _resolve_launch_component(package, serial)
+    if component:
+        res = _adb("shell", "am", "start", "-W", "-n", component,
+                   serial=serial, timeout=60)
+        out = (res.get("stdout") or "") + (res.get("stderr") or "")
+        return {"ok": res["ok"] and "Status: ok" in out, "serial": serial,
+                "method": "am start", "component": component,
+                "detail": _last_line(res)}
+    # Fallback: monkey resolves the launcher activity without a class name.
     res = _adb("shell", "monkey", "-p", package,
                "-c", "android.intent.category.LAUNCHER", "1",
                serial=serial, timeout=60)
     out = (res.get("stdout") or "") + (res.get("stderr") or "")
     return {"ok": res["ok"] and "Events injected: 1" in out, "serial": serial,
-            "detail": _last_line(res)}
+            "method": "monkey", "component": None, "detail": _last_line(res)}
 
 
 KEYEVENTS = {
