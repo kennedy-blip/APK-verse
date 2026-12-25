@@ -159,10 +159,39 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
     try {
         $answers = [string]::Join([Environment]::NewLine, (1..100 | ForEach-Object { "y" }))
         $answers | & $sdkmanager --sdk_root=$sdk --licenses
-        & $sdkmanager --sdk_root=$sdk "emulator" "platform-tools" $image
+        # NOTE: platform-tools is intentionally NOT reinstalled here - step 3
+        # already downloaded it, and sdkmanager would side-install a duplicate
+        # into platform-tools-2 because our manual copy has no package metadata.
+        & $sdkmanager --sdk_root=$sdk "emulator"
+        Write-Host "sdkmanager emulator exit code: $LASTEXITCODE"
     } catch { Warn "sdkmanager install hit a snag: $_" }
 
-    if ((Test-Path $avdmanager) -and (Test-Path $emuExe)) {
+    # Verify the system image actually landed; fall back to other images if
+    # the preferred one is unavailable in the repository.
+    $candidateImages = @(
+        "system-images;android-35;google_apis_playstore;x86_64",
+        "system-images;android-34;google_apis_playstore;x86_64",
+        "system-images;android-35;google_apis;x86_64",
+        "system-images;android-34;google_apis;x86_64"
+    )
+    $chosenImage = $null
+    foreach ($cand in $candidateImages) {
+        $p = $cand -split ";"
+        $imgDir = Join-Path $sdk ("system-images\" + $p[1] + "\" + $p[2] + "\" + $p[3])
+        if (-not (Test-Path $imgDir)) {
+            Write-Host "Installing system image: $cand (about 1-2 GB)..."
+            try {
+                & $sdkmanager --sdk_root=$sdk $cand
+                Write-Host "sdkmanager image exit code: $LASTEXITCODE"
+            } catch { Warn "Image install hit a snag: $_" }
+        }
+        if (Test-Path $imgDir) { $chosenImage = $cand; break }
+        Warn "Image not available/installed: $cand"
+    }
+    if ($chosenImage) { $image = $chosenImage; Write-Host "System image ready: $image" }
+    else { Warn "No system image could be installed - see sdkmanager output above." }
+
+    if ((Test-Path $avdmanager) -and (Test-Path $emuExe) -and $chosenImage) {
         try {
             $existing = & $avdmanager list avd 2>$null | Select-String "apkverse"
             if (-not $existing) {
@@ -185,8 +214,12 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
 }
 
 Say "Done"
-if (Test-Path $emuExe) {
-    Write-Host "Emulator found. Start APKverse with:  .\run.ps1"
+$avdDir = Join-Path $env:USERPROFILE ".android\avd\apkverse.avd"
+if ((Test-Path $emuExe) -and (Test-Path $avdDir)) {
+    Write-Host "Emulator + AVD apkverse ready. Start APKverse with:  .\run.ps1"
+} elseif (Test-Path $emuExe) {
+    Write-Host "Emulator binary installed but AVD apkverse is missing (see warnings above)."
+    Write-Host "Start APKverse with:  .\run.ps1  (you can create the AVD in Android Studio Device Manager, named apkverse)"
 } else {
     Write-Host "Emulator not installed yet (see above). After installing, start with:  .\run.ps1"
 }
