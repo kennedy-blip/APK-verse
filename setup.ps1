@@ -156,6 +156,19 @@ if ($javaHome) { $env:JAVA_HOME = $javaHome; Write-Host "JAVA_HOME = $javaHome" 
 $emuExe = "$sdk\emulator\emulator.exe"
 if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
     Say "4c/4 Installing emulator packages (this is the big download - keep window open)"
+    # Pin the SDK root for every tool in this session (avdmanager reads env vars).
+    $env:ANDROID_SDK_ROOT = $sdk
+    $env:ANDROID_HOME = $sdk
+
+    # Clean out a partial emulator install (interrupted download): a valid
+    # install has package.xml; without it sdkmanager side-installs into
+    # emulator-2 on every run and the canonical copy stays broken.
+    if ((Test-Path $emuExe) -and -not (Test-Path "$sdk\emulator\package.xml")) {
+        Warn "Partial emulator install detected - removing it and emulator-2 so sdkmanager can reinstall cleanly."
+        Remove-Item -Recurse -Force "$sdk\emulator" -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force "$sdk\emulator-2" -ErrorAction SilentlyContinue
+    }
+
     try {
         $answers = [string]::Join([Environment]::NewLine, (1..100 | ForEach-Object { "y" }))
         $answers | & $sdkmanager --sdk_root=$sdk --licenses
@@ -166,8 +179,10 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
         Write-Host "sdkmanager emulator exit code: $LASTEXITCODE"
     } catch { Warn "sdkmanager install hit a snag: $_" }
 
-    # Verify the system image actually landed; fall back to other images if
-    # the preferred one is unavailable in the repository.
+    # Verify the system image actually landed (real files, not just a folder);
+    # fall back to other images if the preferred one is unavailable. A folder
+    # left by an interrupted download is removed first, otherwise sdkmanager
+    # treats it as already present and avdmanager reports no valid images.
     $candidateImages = @(
         "system-images;android-35;google_apis_playstore;x86_64",
         "system-images;android-34;google_apis_playstore;x86_64",
@@ -178,14 +193,21 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
     foreach ($cand in $candidateImages) {
         $p = $cand -split ";"
         $imgDir = Join-Path $sdk ("system-images\" + $p[1] + "\" + $p[2] + "\" + $p[3])
-        if (-not (Test-Path $imgDir)) {
+        $imgValid = (Test-Path "$imgDir\build.prop") -and (Test-Path "$imgDir\system.img")
+        if ((Test-Path $imgDir) -and -not $imgValid) {
+            Warn "Partial image folder detected for $cand - removing it."
+            Remove-Item -Recurse -Force $imgDir -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force "$imgDir-2" -ErrorAction SilentlyContinue
+        }
+        if (-not $imgValid) {
             Write-Host "Installing system image: $cand (about 1-2 GB)..."
             try {
                 & $sdkmanager --sdk_root=$sdk $cand
                 Write-Host "sdkmanager image exit code: $LASTEXITCODE"
             } catch { Warn "Image install hit a snag: $_" }
+            $imgValid = (Test-Path "$imgDir\build.prop") -and (Test-Path "$imgDir\system.img")
         }
-        if (Test-Path $imgDir) { $chosenImage = $cand; break }
+        if ($imgValid) { $chosenImage = $cand; break }
         Warn "Image not available/installed: $cand"
     }
     if ($chosenImage) { $image = $chosenImage; Write-Host "System image ready: $image" }
@@ -193,10 +215,16 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
 
     if ((Test-Path $avdmanager) -and (Test-Path $emuExe) -and $chosenImage) {
         try {
-            $existing = & $avdmanager list avd 2>$null | Select-String "apkverse"
-            if (-not $existing) {
-                Write-Host "Creating AVD 'apkverse' (Pixel 6, API 35 Google Play x86_64)..."
+            $avdConfig = Join-Path $env:USERPROFILE ".android\avd\apkverse.avd\config.ini"
+            $avdPartial = Join-Path $env:USERPROFILE ".android\avd\apkverse.avd"
+            if ((Test-Path $avdPartial) -and -not (Test-Path $avdConfig)) {
+                Warn "Partial AVD folder detected - removing it."
+                Remove-Item -Recurse -Force $avdPartial -ErrorAction SilentlyContinue
+            }
+            if (-not (Test-Path $avdConfig)) {
+                Write-Host "Creating AVD 'apkverse' (Pixel 6, $image)..."
                 "no" | & $avdmanager create avd -n apkverse -k $image -d "pixel_6" --force
+                Write-Host "avdmanager exit code: $LASTEXITCODE"
             } else {
                 Write-Host "AVD 'apkverse' already exists."
             }
