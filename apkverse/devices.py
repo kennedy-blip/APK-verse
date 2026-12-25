@@ -328,9 +328,11 @@ def build_emulator_command(avd_name: str, gpu_mode: str = "auto", cores: int = 2
         raise FileNotFoundError("Android Emulator not found — install via Android Studio SDK Manager")
     if gpu_mode not in ("auto", "host", "swiftshader_indirect", "off"):
         gpu_mode = "auto"
+    # NOTE: no "-no-boot-animation" flag - emulator 37 removed it and exits
+    # immediately with "unknown option" (code 1) when it is present.
     cmd = [emu, "-avd", avd_name, "-gpu", gpu_mode,
            "-cores", str(cores), "-memory", str(memory_mb),
-           "-no-boot-animation", "-accel", "on"]
+           "-accel", "on"]
     if headless:
         cmd.append("-no-window")
     if snapshot:
@@ -396,8 +398,16 @@ def start_emulator(avd_name: str, gpu_mode="auto", cores=2, memory_mb=2048,
     # instead of silently swallowing them (the old DEVNULL behaviour).
     time.sleep(2)
     if proc.poll() is not None:
-        return {"ok": False, "error": f"emulator exited immediately (code {proc.returncode})",
-                "command": cmd, "log": str(log_path), "log_tail": _log_tail(log_path)}
+        tail = _log_tail(log_path)
+        hint = ""
+        low = tail.lower()
+        if "hypervisor driver is not installed" in low or "requires hardware acceleration" in low:
+            hint = (" Hardware acceleration (WHPX) is not installed: open PowerShell as "
+                    "Administrator and run: Enable-WindowsOptionalFeature -Online "
+                    "-FeatureName HypervisorPlatform -All  (then reboot).")
+        return {"ok": False,
+                "error": f"emulator exited immediately (code {proc.returncode}).{hint}",
+                "command": cmd, "log": str(log_path), "log_tail": tail}
     return {"ok": True, "already_running": False, "pid": proc.pid, "command": cmd,
             "log": str(log_path)}
 
