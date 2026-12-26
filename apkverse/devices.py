@@ -1,0 +1,549 @@
+"""Locating adb/emulator/scrcpy and driving them via subprocess.
+
+Everything degrades gracefully: if a tool is missing the API returns
+``found: false`` with install hints instead of raising, so the hub UI is
+still useful (library, analysis, trial notes) before the SDK is installed.
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _sdk_candidates() -> list[Path]:
+    home = Path.home()
+    candidates = []
+    env = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+    if env:
+        candidates.append(Path(env))
+    if platform.system() == "Windows":
+        local = os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local"))
+        candidates += [
+            Path(local) / "Android" / "Sdk",
+            Path(local) / "APKverse" / "android-sdk",
+        ]
+    elif platform.system() == "Darwin":
+        candidates.append(home / "Library" / "Android" / "sdk")
+    else:
+        candidates += [home / "Android" / "Sdk", home / "android-sdk"]
+    return candidates
+
+
+def find_tool(name: str) -> dict:
+    """Locate adb/emulator/scrcpy. Returns {name, found, path, version, hint}."""
+    exe = name + (".exe" if platform.system() == "Windows" and not name.endswith(".exe") else "")
+    env_path = os.environ.get(f"APKVERSE_{name.upper()}")
+    found = None
+    if env_path and Path(env_path).exists():
+        found = Path(env_path)
+    def _from_sdk():
+        for sdk in _sdk_candidates():
+            for sub in (name, f"platform-tools/{name}", f"emulator/{name}"):
+                for cand_name in {sub, sub + ".exe" if platform.system() == "Windows" else sub}:
+                    p = sdk / cand_name
+                    if p.is_file():
+                        return p
+        return None
+
+    def _from_path():
+        which = shutil.which(name) or (shutil.which(exe) if exe != name else None)
+        return Path(which) if which else None
+
+    if not found:
+        # adb/emulator: prefer the SDK's own copies so the hub's adb server
+        # matches the emulator's bundled adb (a stale PATH adb makes the
+        # device flap to "offline"). scrcpy stays PATH-first (not SDK tool).
+        if name in ("adb", "emulator"):
+            found = _from_sdk() or _from_path()
+        else:
+            found = _from_path() or _from_sdk()
+    info = {"name": name, "found": bool(found), "path": str(found) if found else None,
+            "version": None, "hint": _hint_for(name)}
+    if found and name in ("adb", "emulator", "scrcpy"):
+        try:
+            arg = "-V" if name == "adb" else "--version"
+            out = _run([str(found), arg], timeout=10)
+            first = (out.get("stdout") or out.get("stderr") or "").strip().splitlines()
+            info["version"] = first[0] if first else None
+        except Exception:
+            pass
+    return info
+
+
+def _hint_for(name: str) -> str:
+    if name == "adb":
+        return "Install Android SDK Platform-Tools (or Android Studio), or set APKVERSE_ADB."
+    if name == "emulator":
+        return "Install the Android Emulator via Android Studio SDK Manager, or set APKVERSE_EMULATOR."
+    if name == "scrcpy":
+        return "Optional: install scrcpy for a desktop window (genymobile/scrcpy releases)."
+    return ""
+
+
+def _run(cmd, timeout=60):
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        return {"ok": proc.returncode == 0, "returncode": proc.returncode,
+                "stdout": (proc.stdout or "")[-8000:], "stderr": (proc.stderr or "")[-8000:],
+                "error": None}
+    except FileNotFoundError as exc:
+        return {"ok": False, "returncode": -1, "stdout": "", "stderr": "", "error": str(exc)}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "returncode": -2, "stdout": "", "stderr": "",
+                "error": f"timed out after {timeout}s: {' '.join(map(str, cmd[:3]))}…"}
+
+
+def adb_path() -> str | None:
+    return find_tool("adb")["path"]
+
+
+def emulator_path() -> str | None:
+    return find_tool("emulator")["path"]
+
+
+def list_devices() -> list:
+    adb = adb_path()
+    if not adb:
+        return []
+    res = _run([adb, "devices", "-l"], timeout=15)
+    devices = []
+    for line in (res.get("stdout") or "").splitlines()[1:]:
+        parts = line.split()
+        # Include booting ("offline") devices too, so the UI shows progress
+        # instead of nothing until the boot fully completes.
+        if len(parts) >= 2:
+            entry = {"serial": parts[0], "state": parts[1], "model": None, "product": None}
+            for token in parts[2:]:
+                if token.startswith("model:"):
+                    entry["model"] = token.split(":", 1)[1].replace("_", " ")
+                if token.startswith("product:"):
+                    entry["product"] = token.split(":", 1)[1]
+            devices.append(entry)
+    return devices
+
+
+def resolve_serial(serial: str | None) -> str | None:
+    if serial:
+        return serial
+    devices = list_devices()
+    ready = [d for d in devices if d.get("state") == "device"]
+    if ready:
+        return ready[0]["serial"]
+    return devices[0]["serial"] if devices else None
+
+
+def _adb(*args, serial=None, timeout=120):
+    adb = adb_path()
+    if not adb:
+        return {"ok": False, "error": "adb not found — see system hints", "stdout": "", "stderr": ""}
+    cmd = [adb]
+    if serial:
+        cmd += ["-s", serial]
+    cmd += list(args)
+    return _run(cmd, timeout=timeout)
+
+
+def wait_for_boot_completed(serial, timeout=120) -> bool:
+    """Poll until Android reports boot completed. adb shows the device long
+    before the OS is ready; during boot shell commands fail with
+    "device offline" (adbd restarts several times)."""
+    deadline = time.time() + timeout
+    adb = adb_path()
+    while time.time() < deadline:
+        res = _adb("shell", "getprop", "sys.boot_completed", serial=serial, timeout=10)
+        if (res.get("stdout") or "").strip() == "1":
+            return True
+        err = ((res.get("stderr") or "") + (res.get("error") or "")).lower()
+        if adb and "offline" in err:
+            _run([adb, "reconnect"], timeout=10)
+        time.sleep(3)
+    return False
+
+
+def list_installed(serial=None) -> dict:
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected", "packages": []}
+    res = _adb("shell", "pm", "list", "packages", "-3", serial=serial, timeout=30)
+    pkgs = []
+    for line in (res.get("stdout") or "").splitlines():
+        line = line.strip()
+        if line.startswith("package:"):
+            pkgs.append(line.split(":", 1)[1])
+    return {"ok": res["ok"], "serial": serial, "packages": sorted(pkgs),
+            "error": res.get("error") or (None if res["ok"] else (res.get("stderr") or "pm failed"))}
+
+
+def install_apk(stored_path: Path, serial=None) -> dict:
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected", "detail": ""}
+    if not wait_for_boot_completed(serial):
+        return {"ok": False, "error": "device not ready (still booting/offline) after 120s",
+                "serial": serial, "detail": "wait for the Android home screen, then retry"}
+    name = stored_path.name.lower()
+    suffix = stored_path.suffix.lower()
+    if suffix == ".apk":
+        res = _adb("install", "-r", str(stored_path), serial=serial, timeout=300)
+        return {"ok": res["ok"], "serial": serial, "mode": "single",
+                "detail": _last_line(res)}
+    if suffix in (".apks", ".xapk", ".apkm") or _is_zip_with_splits(stored_path):
+        return _install_bundle(stored_path, serial)
+    return {"ok": False, "error": f"unsupported file type: {name}", "detail": ""}
+
+
+def _is_zip_with_splits(path: Path) -> bool:
+    try:
+        with zipfile.ZipFile(path) as zf:
+            return sum(1 for n in zf.namelist() if n.lower().endswith(".apk")) > 1
+    except Exception:
+        return False
+
+
+_NON_MATCHING_ABIS = ("arm64_v8a", "armeabi_v7a", "x86_64", "x86")
+
+
+def _install_bundle(path: Path, serial: str) -> dict:
+    res = _adb("shell", "getprop", "ro.product.cpu.abi", serial=serial, timeout=30)
+    device_abi = (res.get("stdout") or "").strip()
+    abi_token = device_abi.replace("-", "_") if device_abi else ""
+    notes = []
+    with zipfile.ZipFile(path) as zf:
+        names = [n for n in zf.namelist() if n.lower().endswith(".apk")]
+        if any(n.lower().endswith(".obb") for n in zf.namelist()):
+            notes.append("Bundle contains OBB data — base app installed; OBB placed on device storage may still be required by the game.")
+        if not names:
+            return {"ok": False, "error": "bundle contains no .apk files", "detail": ""}
+        extract_dir = path.with_suffix(".extract")
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        chosen = []
+        for n in names:
+            base = Path(n).name
+            # Skip splits for other ABIs when we know the device ABI.
+            if abi_token and any(tok in base and tok != abi_token for tok in _NON_MATCHING_ABIS):
+                continue
+            target = extract_dir / base
+            target.write_bytes(zf.read(n))
+            chosen.append(str(target))
+    if not chosen:
+        return {"ok": False, "error": "no splits matched the device ABI", "detail": device_abi}
+    if len(chosen) == 1:
+        res = _adb("install", "-r", chosen[0], serial=serial, timeout=300)
+        mode = "bundle-single"
+    else:
+        res = _adb("install-multiple", "-r", *chosen, serial=serial, timeout=300)
+        mode = "bundle-multiple"
+    detail = _last_line(res)
+    if notes:
+        detail = ("; ".join(notes) + (" | " if detail else "") + detail)
+    return {"ok": res["ok"], "serial": serial, "mode": mode,
+            "detail": detail, "device_abi": device_abi or None}
+
+
+def _last_line(res: dict) -> str:
+    text = (res.get("stdout") or "").strip() or (res.get("stderr") or "").strip()
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return lines[-1] if lines else (res.get("error") or "")
+
+
+def _resolve_launch_component(package: str, serial) -> str | None:
+    """Resolve the MAIN/LAUNCHER activity, falling back to LEANBACK_LAUNCHER
+    (Android TV apps declare only the leanback category, so a plain
+    LAUNCHER monkey launch finds nothing to start)."""
+    for cat in ("android.intent.category.LAUNCHER",
+                "android.intent.category.LEANBACK_LAUNCHER"):
+        res = _adb("shell", "cmd", "package", "resolve-activity", "--brief",
+                   "-a", "android.intent.action.MAIN", "-c", cat, package,
+                   serial=serial, timeout=30)
+        out = (res.get("stdout") or "") + (res.get("stderr") or "")
+        matches = re.findall(r"[\w.]+/[\w.$]+", out)
+        if matches:  # --brief prints the component as its own final line
+            return matches[-1]
+    return None
+
+
+def launch_package(package: str, serial=None) -> dict:
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected"}
+    if not wait_for_boot_completed(serial):
+        return {"ok": False, "error": "device not ready (still booting/offline) after 120s",
+                "serial": serial, "method": None, "component": None,
+                "detail": "wait for the Android home screen, then retry"}
+    component = _resolve_launch_component(package, serial)
+    if component:
+        res = _adb("shell", "am", "start", "-W", "-n", component,
+                   serial=serial, timeout=60)
+        out = (res.get("stdout") or "") + (res.get("stderr") or "")
+        return {"ok": res["ok"] and "Status: ok" in out, "serial": serial,
+                "method": "am start", "component": component,
+                "detail": _last_line(res)}
+    # Fallback: monkey resolves the launcher activity without a class name.
+    res = _adb("shell", "monkey", "-p", package,
+               "-c", "android.intent.category.LAUNCHER", "1",
+               serial=serial, timeout=60)
+    out = (res.get("stdout") or "") + (res.get("stderr") or "")
+    return {"ok": res["ok"] and "Events injected: 1" in out, "serial": serial,
+            "method": "monkey", "component": None, "detail": _last_line(res)}
+
+
+def force_stop(package: str, serial=None) -> dict:
+    """Force-stop an app (escape hatch for apps that trap navigation)."""
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected"}
+    res = _adb("shell", "am", "force-stop", package, serial=serial, timeout=30)
+    return {"ok": res["ok"], "serial": serial, "package": package,
+            "detail": _last_line(res)}
+
+
+KEYEVENTS = {
+    "HOME": "3", "BACK": "4", "APP_SWITCH": "187",
+    "VOLUME_UP": "24", "VOLUME_DOWN": "25", "POWER": "26",
+    "MENU": "82", "ENTER": "66", "DPAD_UP": "19", "DPAD_DOWN": "20",
+    "DPAD_LEFT": "21", "DPAD_RIGHT": "22", "DPAD_CENTER": "23",
+}
+
+
+def send_keyevent(key: str, serial=None) -> dict:
+    code = KEYEVENTS.get(key.upper())
+    if code is None:
+        return {"ok": False, "error": f"unknown key: {key}"}
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected"}
+    res = _adb("shell", "input", "keyevent", code, serial=serial, timeout=30)
+    return {"ok": res["ok"], "serial": serial, "key": key.upper(), "code": code,
+            "detail": _last_line(res)}
+
+
+def set_rotation(landscape: bool, serial=None) -> dict:
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected"}
+    _adb("shell", "settings", "put", "system", "accelerometer_rotation", "0",
+         serial=serial, timeout=30)
+    res = _adb("shell", "settings", "put", "system", "user_rotation",
+               "1" if landscape else "0", serial=serial, timeout=30)
+    return {"ok": res["ok"], "serial": serial, "orientation": "landscape" if landscape else "portrait"}
+
+
+def shell(command: str, serial=None, timeout=60) -> dict:
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected"}
+    res = _adb("shell", command, serial=serial, timeout=timeout)
+    return {**res, "serial": serial}
+
+
+def logcat(serial=None, lines: int = 200) -> dict:
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected", "text": ""}
+    res = _adb("logcat", "-d", "-t", str(max(10, min(lines, 2000))), serial=serial, timeout=60)
+    return {"ok": res["ok"], "serial": serial, "text": res.get("stdout") or res.get("stderr") or "",
+            "error": res.get("error")}
+
+
+def snapshot_list(serial=None) -> dict:
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected", "text": ""}
+    res = _adb("emu", "avsnapshot", "list", serial=serial, timeout=30)
+    return {"ok": res["ok"], "serial": serial, "text": (res.get("stdout") or res.get("stderr") or "").strip(),
+            "error": res.get("error")}
+
+
+def snapshot_save(name: str, serial=None) -> dict:
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected"}
+    clean = re.sub(r"[^A-Za-z0-9_.-]+", "_", name or "apkverse-save").strip("_") or "apkverse-save"
+    res = _adb("emu", "avsnapshot", "save", clean, serial=serial, timeout=120)
+    return {"ok": res["ok"], "serial": serial, "name": clean, "detail": _last_line(res),
+            "error": res.get("error")}
+
+
+# --------------------------------------------------------------------------
+# Emulator / scrcpy process management
+# --------------------------------------------------------------------------
+_processes: dict = {}
+
+
+def build_emulator_command(avd_name: str, gpu_mode: str = "auto", cores: int = 2,
+                           memory_mb: int = 2048, snapshot: str | None = None,
+                           headless: bool = True) -> list:
+    emu = emulator_path()
+    if not emu:
+        raise FileNotFoundError("Android Emulator not found — install via Android Studio SDK Manager")
+    if gpu_mode not in ("auto", "host", "swiftshader_indirect", "off"):
+        gpu_mode = "auto"
+    # NOTE: no "-no-boot-animation" flag - emulator 37 removed it and exits
+    # immediately with "unknown option" (code 1) when it is present.
+    cmd = [emu, "-avd", avd_name, "-gpu", gpu_mode,
+           "-cores", str(cores), "-memory", str(memory_mb),
+           "-accel", "on"]
+    if headless:
+        cmd.append("-no-window")
+    if snapshot:
+        cmd += ["-snapshot", snapshot]
+    return cmd
+
+
+def _emulator_log_path() -> Path:
+    base = os.environ.get("APKVERSE_DATA")
+    root = Path(base) if base else Path(__file__).resolve().parent.parent / "data"
+    return root / "logs" / "emulator.log"
+
+
+def _log_tail(path: Path, lines: int = 15) -> str:
+    try:
+        text = path.read_text(errors="replace").splitlines()
+        return "\n".join(text[-lines:])
+    except Exception:
+        return ""
+
+
+_emulator_log_handle = None
+
+
+def start_emulator(avd_name: str, gpu_mode="auto", cores=2, memory_mb=2048,
+                   snapshot=None, headless=True) -> dict:
+    global _emulator_log_handle
+    if "emulator" in _processes and _processes["emulator"].poll() is None:
+        return {"ok": True, "already_running": True, "pid": _processes["emulator"].pid,
+                "command": _processes["emulator"].args, "log": str(_emulator_log_path())}
+    try:
+        cmd = build_emulator_command(avd_name, gpu_mode, cores, memory_mb, snapshot, headless)
+    except FileNotFoundError as exc:
+        return {"ok": False, "error": str(exc), "log": str(_emulator_log_path())}
+    # Pin SDK roots from the emulator's own location so the child finds the
+    # SDK and AVDs regardless of how/where the hub itself was launched.
+    env = dict(os.environ)
+    emu = emulator_path()
+    if emu:
+        sdk_root = str(Path(emu).resolve().parent.parent)
+        env["ANDROID_SDK_ROOT"] = sdk_root
+        env["ANDROID_HOME"] = sdk_root
+    log_path = _emulator_log_path()
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        _emulator_log_handle = open(log_path, "ab")
+        out_target = _emulator_log_handle
+    except Exception:
+        out_target = subprocess.DEVNULL
+    try:
+        kwargs = {"env": env}
+        if platform.system() == "Windows":
+            kwargs["creationflags"] = _CREATE_NO_WINDOW
+        else:
+            kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, stdout=out_target, stderr=subprocess.STDOUT, **kwargs)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "command": cmd,
+                "log": str(log_path)}
+    _processes["emulator"] = proc
+    # Give it a moment: report instant exits (bad AVD name, missing hardware
+    # acceleration, GPU init failure) with the tail of the emulator's log
+    # instead of silently swallowing them (the old DEVNULL behaviour).
+    time.sleep(2)
+    if proc.poll() is not None:
+        tail = _log_tail(log_path)
+        hint = ""
+        low = tail.lower()
+        if "hypervisor driver is not installed" in low or "requires hardware acceleration" in low:
+            hint = (" Hardware acceleration (WHPX) is not installed: open PowerShell as "
+                    "Administrator and run: Enable-WindowsOptionalFeature -Online "
+                    "-FeatureName HypervisorPlatform -All  (then reboot).")
+        return {"ok": False,
+                "error": f"emulator exited immediately (code {proc.returncode}).{hint}",
+                "command": cmd, "log": str(log_path), "log_tail": tail}
+    return {"ok": True, "already_running": False, "pid": proc.pid, "command": cmd,
+            "log": str(log_path)}
+
+
+def stop_emulator() -> dict:
+    proc = _processes.get("emulator")
+    stopped = False
+    adb = adb_path()
+    if adb:
+        # Graceful quit first (releases the AVD lock cleanly).
+        _run([adb, "emu", "kill"], timeout=10)
+        time.sleep(1)
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=6)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    if proc is not None and proc.poll() is not None:
+        stopped = True
+    _processes.pop("emulator", None)
+    return {"ok": True, "stopped": stopped, "log": str(_emulator_log_path())}
+
+
+def launch_scrcpy(serial=None, package: str | None = None, max_size: int = 1024) -> dict:
+    info = find_tool("scrcpy")
+    if not info["found"]:
+        return {"ok": False, "error": "scrcpy not found", "hint": info["hint"]}
+    serial = resolve_serial(serial)
+    cmd = [info["path"]]
+    if serial:
+        cmd += ["-s", serial]
+    cmd += ["-m", str(max_size)]
+    if package:
+        cmd += ["--start-app", package]
+    try:
+        kwargs = {}
+        if platform.system() != "Windows":
+            kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, **kwargs)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "command": cmd}
+    _processes[f"scrcpy:{serial}"] = proc
+    return {"ok": True, "pid": proc.pid, "command": cmd, "serial": serial}
+
+
+def check_virtualization() -> dict:
+    """Best-effort host virtualization detection (Windows/Linux/macOS)."""
+    system = platform.system()
+    if system == "Linux":
+        try:
+            cpuinfo = Path("/proc/cpuinfo").read_text(errors="ignore")
+        except OSError:
+            cpuinfo = ""
+        flags = set(re.findall(r"\b(vmx|svm)\b", cpuinfo))
+        kvm = Path("/dev/kvm").exists()
+        return {"platform": system, "cpu_flags": sorted(flags), "kvm_device": kvm,
+                "likely_enabled": bool(flags and kvm),
+                "detail": "Needs vmx/svm CPU flag and /dev/kvm access."}
+    if system == "Windows":
+        res = _run(["systeminfo"], timeout=30)
+        text = (res.get("stdout") or "") + (res.get("stderr") or "")
+        m = re.search(r"Virtualization Enabled In Firmware:\s*(\w+)", text, re.I)
+        m2 = re.search(r"VM Monitor Mode Extensions:\s*(\w+)", text, re.I)
+        enabled = (m.group(1).lower() == "yes") if m else None
+        return {"platform": system, "firmware_enabled": enabled,
+                "vm_monitor_extensions": m2.group(1) if m2 else None,
+                "likely_enabled": enabled,
+                "detail": "Enable Intel VT-x in BIOS, then re-check in Task Manager → Performance → CPU."}
+    if system == "Darwin":
+        return {"platform": system, "likely_enabled": True,
+                "detail": "macOS uses Hypervisor.framework; Apple Silicon is always virtualization-capable."}
+    return {"platform": system, "likely_enabled": None, "detail": "unknown platform"}

@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>APKverse — private Android hub</title>
+<link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">◉</div>
+    <div>
+      <h1>APKverse</h1>
+      <p>private phone-in-a-site · local only · 1 user</p>
+    </div>
+  </div>
+  <div class="syschips" id="sysChips">
+    <span class="chip" id="chipAdb">adb: checking…</span>
+    <span class="chip" id="chipEmu">emulator: checking…</span>
+    <span class="chip" id="chipVirt">virtualization: checking…</span>
+    <span class="chip" id="chipDevice">device: none</span>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- ── Library ─────────────────────────────────────────── -->
+  <aside class="panel library">
+    <div class="panel-head">
+      <h2>APK Library</h2>
+      <span class="count" id="appCount">0</span>
+    </div>
+
+    <div id="dropZone" class="dropzone">
+      <strong>Drop APK files here</strong>
+      <span>.apk · .apks · .xapk · .apkm</span>
+      <input type="file" id="fileInput" accept=".apk,.apks,.xapk,.apkm,.aab" multiple hidden />
+      <button class="btn ghost" id="browseBtn" type="button">Browse files</button>
+      <div class="upload-progress" id="uploadProgress" hidden><div id="uploadBar"></div></div>
+    </div>
+
+    <div id="appList" class="app-list">
+      <p class="muted" id="emptyLibrary">No APKs yet. Drop a file above — it gets analysed (ABI, SDK, permissions, Google-services hints) and stored locally in <code>data/</code>.</p>
+    </div>
+
+    <div class="lib-foot muted">
+      Test files you legally hold. Analysis is local; nothing is uploaded anywhere.
+    </div>
+  </aside>
+
+  <!-- ── Stage / phone ───────────────────────────────────── -->
+  <section class="stage">
+    <div class="stage-toolbar">
+      <div class="device-select">
+        <label for="serialSelect">Device</label>
+        <select id="serialSelect"><option value="">— none —</option></select>
+        <button class="btn small" id="refreshDevices" type="button">↻</button>
+      </div>
+      <div class="stage-actions">
+        <button class="btn small" id="openStreamBtn" type="button">Open stream ↗</button>
+        <button class="btn small" id="desktopScrcpyBtn" type="button">scrcpy window</button>
+        <button class="btn small" id="rotateBtn" type="button">Rotate</button>
+        <button class="btn small primary" id="fullscreenBtn" type="button">⛶ Fullscreen</button>
+      </div>
+    </div>
+
+    <div class="phone-wrap" id="phoneWrap">
+      <div class="phone" id="phone">
+        <div class="notch"></div>
+        <iframe id="streamFrame" title="Android stream (ws-scrcpy)" referrerpolicy="no-referrer"></iframe>
+        <div class="stream-placeholder" id="streamPlaceholder">
+          <div class="ph-icon">📱</div>
+          <h3 id="phTitle">No stream connected</h3>
+          <p id="phText">Start the emulator, then run the browser streamer (ws-scrcpy-plus) and press <em>Connect stream</em>.</p>
+          <div class="ph-steps">
+            <code>docker compose up -d</code> <span>(ws-scrcpy-plus)</span><br/>
+            <code>adb connect localhost:5555</code> <span>(emulator TCP) or USB device</span>
+          </div>
+          <button class="btn primary" id="connectBtn" type="button">Connect stream</button>
+          <p class="muted small">On your Windows PC after <code>setup.ps1</code>, the right panel walks you through this in order.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="transportbar">
+      <button class="tbtn" data-key="BACK" type="button">‹ Back</button>
+      <button class="tbtn home" data-key="HOME" type="button">● Home</button>
+      <button class="tbtn" data-key="APP_SWITCH" type="button">▦ Recents</button>
+      <span class="tsep"></span>
+      <button class="tbtn" data-key="VOLUME_UP" type="button">Vol +</button>
+      <button class="tbtn" data-key="VOLUME_DOWN" type="button">Vol −</button>
+      <button class="tbtn" data-key="MENU" type="button">Menu</button>
+      <span class="tsep"></span>
+      <button class="tbtn" data-key="ENTER" type="button">Enter</button>
+      <span class="tsep"></span>
+      <button class="tbtn" data-key="DPAD_UP" type="button" title="D-pad up (TV-style apps)">↑</button>
+      <button class="tbtn" data-key="DPAD_LEFT" type="button" title="D-pad left">←</button>
+      <button class="tbtn" data-key="DPAD_CENTER" type="button" title="D-pad centre / select">OK</button>
+      <button class="tbtn" data-key="DPAD_RIGHT" type="button" title="D-pad right">→</button>
+      <button class="tbtn" data-key="DPAD_DOWN" type="button" title="D-pad down">↓</button>
+      <span class="tsep"></span>
+      <button class="tbtn" id="forceStopBtn" type="button" title="Force-stop the selected app">■ Stop app</button>
+    </div>
+
+    <div class="official-tiles">
+      <h3>Official web tiles <span class="muted">(better than APKs for DRM services)</span></h3>
+      <div class="tiles">
+        <a href="https://www.youtube.com" target="_blank" rel="noreferrer">YouTube</a>
+        <a href="https://www.showmax.com" target="_blank" rel="noreferrer">Showmax</a>
+        <a href="https://www.netflix.com" target="_blank" rel="noreferrer">Netflix</a>
+        <a href="https://www.fifa.com/fifaplus" target="_blank" rel="noreferrer">FIFA+</a>
+        <a href="https://www.uefa.tv" target="_blank" rel="noreferrer">UEFA.tv</a>
+        <a href="https://f-droid.org" target="_blank" rel="noreferrer">F-Droid catalogue</a>
+      </div>
+      <p class="muted small">DRM streaming works properly in desktop Chrome. In an emulator it is usually capped or black — by design of the DRM system, not a bug we can patch.</p>
+    </div>
+  </section>
+
+  <!-- ── Control panel ───────────────────────────────────── -->
+  <aside class="panel controls">
+    <div class="panel-head"><h2>Emulator &amp; Device</h2></div>
+
+    <section class="card">
+      <h3>System detection</h3>
+      <div id="systemInfo" class="kv"><span class="muted">loading…</span></div>
+    </section>
+
+    <section class="card">
+      <h3>Start Android Emulator</h3>
+      <label class="fld">AVD name <input id="avdName" value="apkverse" /></label>
+      <label class="fld">GPU mode
+        <select id="gpuMode">
+          <option value="auto">auto (recommended)</option>
+          <option value="host">host (your GPU)</option>
+          <option value="swiftshader_indirect">software (SwiftShader)</option>
+        </select>
+      </label>
+      <div class="row">
+        <label class="fld">Cores <input id="emuCores" type="number" min="1" max="8" value="2" /></label>
+        <label class="fld">RAM MB <input id="emuMemory" type="number" min="1024" max="8192" step="512" value="2048" /></label>
+      </div>
+      <label class="fld">Snapshot on boot <input id="bootSnapshot" placeholder="(none)" /></label>
+      <button class="btn primary block" id="startEmuBtn" type="button">▶ Start emulator</button>
+      <button class="btn block" id="stopEmuBtn" type="button">■ Stop emulator</button>
+      <p class="muted small">Create the AVD once with <code>setup.ps1</code> (or Android Studio Device Manager), then start it here. Boot takes 1–3 min first time; snapshots make later boots seconds.</p>
+    </section>
+
+    <section class="card">
+      <h3>Stream URL (ws-scrcpy-plus)</h3>
+      <label class="fld"><input id="streamUrl" value="http://localhost:8000" /></label>
+      <button class="btn block" id="saveStreamBtn" type="button">Save stream URL</button>
+    </section>
+
+    <section class="card">
+      <h3>Snapshots</h3>
+      <div class="row">
+        <input id="snapName" placeholder="my-clean-boot" />
+        <button class="btn" id="snapSaveBtn" type="button">Save</button>
+        <button class="btn" id="snapListBtn" type="button">List</button>
+      </div>
+      <pre id="snapOut" class="miniout" hidden></pre>
+    </section>
+
+    <section class="card">
+      <h3>Installed apps (3rd-party)</h3>
+      <button class="btn block" id="installedBtn" type="button">Refresh installed list</button>
+      <div id="installedList" class="pkg-list"></div>
+    </section>
+
+    <section class="card">
+      <h3>Device logcat</h3>
+      <button class="btn block" id="logcatBtn" type="button">Fetch last 200 lines</button>
+      <pre id="logcatOut" class="miniout tall" hidden></pre>
+    </section>
+
+    <section class="card danger-zone">
+      <h3>Selected app</h3>
+      <p class="muted small" id="selectedInfo">Select an app in the library to install / launch / delete it.</p>
+      <div class="row wrap">
+        <button class="btn primary" id="installBtn" type="button" disabled>Install</button>
+        <button class="btn" id="launchBtn" type="button" disabled>Launch</button>
+        <button class="btn" id="uninstallFileBtn" type="button" disabled>Delete file</button>
+      </div>
+      <div id="selectedTrial" hidden>
+        <label class="fld">Trial status
+          <select id="trialStatus">
+            <option value="untested">Untested</option>
+            <option value="launches">Launches</option>
+            <option value="usable-10min">Usable ≥10 min</option>
+            <option value="failed">Failed</option>
+          </select>
+        </label>
+        <label class="fld">Trial note <input id="trialNote" placeholder="e.g. black screen on video, audio ok" /></label>
+        <button class="btn block" id="saveTrialBtn" type="button">Save trial result</button>
+      </div>
+    </section>
+  </aside>
+</main>
+
+<div class="toasts" id="toasts"></div>
+
+<!-- Inspect drawer -->
+<div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+<aside class="drawer" id="drawer" hidden>
+  <div class="drawer-head">
+    <h3 id="drawerTitle">Inspect</h3>
+    <button class="btn small" id="drawerClose" type="button">✕</button>
+  </div>
+  <div id="drawerBody" class="drawer-body"></div>
+</aside>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
