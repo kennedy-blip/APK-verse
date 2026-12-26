@@ -13,6 +13,13 @@ internet. Everything stays in `data/` on your machine.
 > black in any emulator by design — use the official web players (linked as tiles in the UI).
 > Don't sign important/banking accounts into emulators.
 
+## Status
+
+v1.0 is finalized on `main`: local hub + APK library/trials + emulator control
+(start/stop, install, launch incl. TV-style apps, D-pad transport, logcat),
+verified working on Windows 11. The in-browser streamer (ws-scrcpy-plus) is
+optional — the emulator window itself is fully usable today.
+
 ## Architecture
 
 ```
@@ -47,6 +54,30 @@ Task Manager → Performance → CPU), Python 3.11+ (python.org, tick "Add to PA
 
 Then open <http://localhost:8799>. In the right panel: **Start emulator** → wait for boot →
 **Refresh devices** → start the streamer (below) → **Connect stream**.
+
+### Everyday launch (no terminal, v1.0)
+
+After the one-time setup and a first visible run with `run.bat`:
+
+- **Double-click `APKverse.vbs`** — the hub starts hidden (no console window)
+  and opens your browser at <http://localhost:8799>. Desktop shortcut:
+  right-click `APKverse.vbs` → *Send to → Desktop (create shortcut)*.
+- In the hub, **▶ Start emulator** / **■ Stop emulator** control the virtual phone.
+- **Double-click `stop-apkverse.bat`** to quit everything (the emulator is asked
+  to shut down gracefully first, then the hub process is stopped).
+
+Visible-terminal alternatives: `run.bat` (double-click, shows logs) or
+`powershell -ExecutionPolicy Bypass -File .\run.ps1`.
+
+Safety: the hub binds `127.0.0.1` only — reachable solely from this PC.
+Never port-forward 8799 (or any streamer port) to the internet.
+
+If the emulator ever shuts down abruptly, check the tail of
+`data\logs\emulator.log` — the last `ERROR` lines name the cause. Usual
+suspects: host-GPU mode instability on old Intel drivers (switch GPU mode back
+to `auto`), host RAM pressure (keep guest RAM ≤ 3072 MB on an 8 GB PC), or a
+corrupt quick-boot snapshot (stop the emulator, delete
+`%USERPROFILE%\.android\avd\apkverse.avd\snapshots`, then start again).
 
 ### Browser streamer (ws-scrcpy-plus)
 

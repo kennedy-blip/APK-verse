@@ -48,7 +48,7 @@ DEFAULT_SETTINGS = {
     "headless": "false",
 }
 
-app = FastAPI(title="APKverse (private)", version="0.1.0")
+app = FastAPI(title="APKverse (private)", version="1.0.0")
 
 
 def settings() -> dict:
