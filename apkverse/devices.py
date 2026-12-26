@@ -465,6 +465,29 @@ def start_emulator(avd_name: str, gpu_mode="auto", cores=2, memory_mb=2048,
             "log": str(log_path)}
 
 
+def stop_emulator() -> dict:
+    proc = _processes.get("emulator")
+    stopped = False
+    adb = adb_path()
+    if adb:
+        # Graceful quit first (releases the AVD lock cleanly).
+        _run([adb, "emu", "kill"], timeout=10)
+        time.sleep(1)
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=6)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    if proc is not None and proc.poll() is not None:
+        stopped = True
+    _processes.pop("emulator", None)
+    return {"ok": True, "stopped": stopped, "log": str(_emulator_log_path())}
+
+
 def launch_scrcpy(serial=None, package: str | None = None, max_size: int = 1024) -> dict:
     info = find_tool("scrcpy")
     if not info["found"]:

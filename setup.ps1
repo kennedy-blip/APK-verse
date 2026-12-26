@@ -282,7 +282,8 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
                     # Fallback: avdmanager refused a valid image (seen in the
                     # wild with newer tool versions). An AVD is just config.ini
                     # + apkverse.ini - write them directly (Pixel 6 profile,
-                    # 2 cores / 2048 MB RAM to stay light on a dual-core PC).
+                    # 2 cores / 2048 MB RAM, leaner 720p screen to stay light
+                    # on a dual-core PC with software rendering).
                     Warn "avdmanager did not create the AVD - writing config.ini manually."
                     $mp = $image -split ";"
                     $imgFwd = (($sdk -replace '\\','/') + "/system-images/" + $mp[1] + "/" + $mp[2] + "/" + $mp[3] + "/")
@@ -314,11 +315,11 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
                         "hw.gpu.enabled=yes",
                         "hw.gpu.mode=auto",
                         "hw.keyboard=yes",
-                        "hw.lcd.density=420",
+                        "hw.lcd.density=320",
                         "hw.mainKeys=no",
                         "hw.ramSize=2048",
-                        "hw.screen.height=2400",
-                        "hw.screen.width=1080",
+                        "hw.screen.height=1600",
+                        "hw.screen.width=720",
                         "hw.sensors.orientation=yes",
                         "hw.sensors.proximity=yes",
                         "hw.trackBall=no",

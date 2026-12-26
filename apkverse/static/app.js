@@ -386,6 +386,21 @@ async function startEmulator() {
   btn.textContent = "▶ Start emulator";
 }
 
+async function stopEmulator() {
+  const btn = $("#stopEmuBtn");
+  btn.disabled = true;
+  btn.textContent = "Stopping…";
+  try {
+    const r = await api("/api/emulator/stop", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+    });
+    renderDevices(r.devices || []);
+    toast("Emulator stopped.", "ok", 4000);
+  } catch (err) { toast(err.message, "bad"); }
+  btn.disabled = false;
+  btn.textContent = "■ Stop emulator";
+}
+
 async function saveSettingsFromForm() {
   try {
     await api("/api/settings", {
@@ -461,6 +476,7 @@ function init() {
     b.addEventListener("click", () => sendKey(b.dataset.key)));
 
   $("#startEmuBtn").addEventListener("click", startEmulator);
+  $("#stopEmuBtn").addEventListener("click", stopEmulator);
   $("#saveStreamBtn").addEventListener("click", async () => {
     await saveSettingsFromForm();
     toast("Stream URL saved", "ok", 2500);

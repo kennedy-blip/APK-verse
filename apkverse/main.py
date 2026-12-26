@@ -309,6 +309,11 @@ def emulator_start(payload: EmulatorStart | None = None):
     return {"result": result, "devices": devices.list_devices()}
 
 
+@app.post("/api/emulator/stop")
+def emulator_stop():
+    return {"result": devices.stop_emulator(), "devices": devices.list_devices()}
+
+
 @app.get("/api/emulator/snapshots")
 def snapshot_list(serial: str | None = None):
     return devices.snapshot_list(serial=serial)
