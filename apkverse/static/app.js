@@ -312,6 +312,19 @@ async function sendKey(key) {
   } catch (err) { toast(err.message, "bad"); }
 }
 
+async function forceStopApp() {
+  const app = state.apps.find((a) => a.id === state.selectedId);
+  const pkg = app?.package || null;
+  if (!pkg) { toast("Select an app in the Library first, then Stop app.", "info", 4000); return; }
+  try {
+    const r = await api("/api/device/force-stop", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ serial: serial(), package: pkg }),
+    });
+    toast(r.ok ? `Stopped ${pkg}` : `Stop failed: ${r.detail || r.error || "unknown"}`, r.ok ? "ok" : "bad", 4000);
+  } catch (err) { toast(err.message, "bad"); }
+}
+
 async function refreshInstalled() {
   const box = $("#installedList");
   try {
@@ -474,6 +487,7 @@ function init() {
   });
   document.querySelectorAll("[data-key]").forEach((b) =>
     b.addEventListener("click", () => sendKey(b.dataset.key)));
+  $("#forceStopBtn").addEventListener("click", forceStopApp);
 
   $("#startEmuBtn").addEventListener("click", startEmulator);
   $("#stopEmuBtn").addEventListener("click", stopEmulator);

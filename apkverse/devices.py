@@ -300,6 +300,16 @@ def launch_package(package: str, serial=None) -> dict:
             "method": "monkey", "component": None, "detail": _last_line(res)}
 
 
+def force_stop(package: str, serial=None) -> dict:
+    """Force-stop an app (escape hatch for apps that trap navigation)."""
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected"}
+    res = _adb("shell", "am", "force-stop", package, serial=serial, timeout=30)
+    return {"ok": res["ok"], "serial": serial, "package": package,
+            "detail": _last_line(res)}
+
+
 KEYEVENTS = {
     "HOME": "3", "BACK": "4", "APP_SWITCH": "187",
     "VOLUME_UP": "24", "VOLUME_DOWN": "25", "POWER": "26",

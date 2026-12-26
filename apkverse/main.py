@@ -288,6 +288,13 @@ def launch_package(payload: DeviceAction):
     return devices.launch_package(payload.package, serial=payload.serial)
 
 
+@app.post("/api/device/force-stop")
+def force_stop(payload: DeviceAction):
+    if not payload.package:
+        raise HTTPException(422, "package required")
+    return devices.force_stop(payload.package, serial=payload.serial)
+
+
 @app.get("/api/device/logcat")
 def logcat(serial: str | None = None, lines: int = 200):
     return devices.logcat(serial=serial, lines=lines)
