@@ -383,9 +383,28 @@ def snapshot_save(name: str, serial=None) -> dict:
 _processes: dict = {}
 
 
+MIN_EMULATOR_MEMORY_MB = 3072
+MAX_EMULATOR_MEMORY_MB = 4096
+
+
+def _clamp_memory_mb(memory_mb) -> int:
+    """Keep the Google Play image in its stable RAM band.
+
+    Below 3072 MB, Play services + System UI on this image repeatedly trip
+    low-memory kills and ANR dialogs ("System UI isn't responding") on an
+    8 GB host; above 4096 MB the guest starts pressuring the host instead.
+    """
+    try:
+        value = int(memory_mb)
+    except (TypeError, ValueError):
+        value = MIN_EMULATOR_MEMORY_MB
+    return max(MIN_EMULATOR_MEMORY_MB, min(MAX_EMULATOR_MEMORY_MB, value))
+
+
 def build_emulator_command(avd_name: str, gpu_mode: str = "auto", cores: int = 2,
-                           memory_mb: int = 2048, snapshot: str | None = None,
-                           headless: bool = True) -> list:
+                           memory_mb: int = MIN_EMULATOR_MEMORY_MB,
+                           snapshot: str | None = None,
+                           headless: bool = True, cold_boot: bool = False) -> list:
     emu = emulator_path()
     if not emu:
         raise FileNotFoundError("Android Emulator not found — install via Android Studio SDK Manager")
@@ -394,12 +413,17 @@ def build_emulator_command(avd_name: str, gpu_mode: str = "auto", cores: int = 2
     # NOTE: no "-no-boot-animation" flag - emulator 37 removed it and exits
     # immediately with "unknown option" (code 1) when it is present.
     cmd = [emu, "-avd", avd_name, "-gpu", gpu_mode,
-           "-cores", str(cores), "-memory", str(memory_mb),
+           "-cores", str(cores), "-memory", str(_clamp_memory_mb(memory_mb)),
            "-accel", "on"]
     if headless:
         cmd.append("-no-window")
     if snapshot:
         cmd += ["-snapshot", snapshot]
+    elif cold_boot:
+        # A quick-boot snapshot left behind by an abrupt shutdown can restore
+        # a half-dead System UI on every boot. Cold-booting (load nothing,
+        # save nothing) breaks that loop permanently; boots are slower.
+        cmd += ["-no-snapshot-load", "-no-snapshot-save"]
     return cmd
 
 
@@ -420,14 +444,16 @@ def _log_tail(path: Path, lines: int = 15) -> str:
 _emulator_log_handle = None
 
 
-def start_emulator(avd_name: str, gpu_mode="auto", cores=2, memory_mb=2048,
-                   snapshot=None, headless=True) -> dict:
+def start_emulator(avd_name: str, gpu_mode="auto", cores=2,
+                   memory_mb=MIN_EMULATOR_MEMORY_MB,
+                   snapshot=None, headless=True, cold_boot=False) -> dict:
     global _emulator_log_handle
     if "emulator" in _processes and _processes["emulator"].poll() is None:
         return {"ok": True, "already_running": True, "pid": _processes["emulator"].pid,
                 "command": _processes["emulator"].args, "log": str(_emulator_log_path())}
     try:
-        cmd = build_emulator_command(avd_name, gpu_mode, cores, memory_mb, snapshot, headless)
+        cmd = build_emulator_command(avd_name, gpu_mode, cores, memory_mb, snapshot, headless,
+                                     cold_boot=cold_boot)
     except FileNotFoundError as exc:
         return {"ok": False, "error": str(exc), "log": str(_emulator_log_path())}
     # Pin SDK roots from the emulator's own location so the child finds the
@@ -496,6 +522,36 @@ def stop_emulator() -> dict:
         stopped = True
     _processes.pop("emulator", None)
     return {"ok": True, "stopped": stopped, "log": str(_emulator_log_path())}
+
+
+def reset_avd_snapshots(avd_name: str) -> dict:
+    """Delete quick-boot snapshot state (repair for wedged System UI loops).
+
+    Only snapshot files are removed; installed apps and /data are untouched.
+    The emulator must be stopped first (the hub tracks its own child).
+    """
+    proc = _processes.get("emulator")
+    if proc is not None and proc.poll() is None:
+        return {"ok": False, "error": "stop the emulator first, then clear snapshots"}
+    clean = (avd_name or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", clean):
+        return {"ok": False, "error": f"invalid AVD name: {avd_name!r}"}
+    avd_home = os.environ.get("ANDROID_AVD_HOME")
+    base = Path(avd_home) if avd_home else Path.home() / ".android" / "avd"
+    avd_dir = base / f"{clean}.avd"
+    removed: list[str] = []
+    try:
+        snapshots = avd_dir / "snapshots"
+        if snapshots.is_dir():
+            shutil.rmtree(snapshots)
+            removed.append(str(snapshots))
+        choice = avd_dir / "quickbootChoice.ini"
+        if choice.is_file():
+            choice.unlink()
+            removed.append(str(choice))
+    except OSError as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "avd_name": clean}
+    return {"ok": True, "avd_name": clean, "dir": str(avd_dir), "removed": removed}
 
 
 def launch_scrcpy(serial=None, package: str | None = None, max_size: int = 1024) -> dict:

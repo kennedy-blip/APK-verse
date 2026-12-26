@@ -14,6 +14,9 @@ from pathlib import Path
 _TMP = tempfile.mkdtemp(prefix="apkverse-test-")
 os.environ["APKVERSE_DATA"] = _TMP
 
+from unittest.mock import patch  # noqa: E402
+
+from apkverse import devices  # noqa: E402
 from apkverse.apkanalyzer import analyse_bytes, parse_axml  # noqa: E402
 
 
@@ -140,6 +143,39 @@ class TestAnalyzer(unittest.TestCase):
         self.assertEqual(info.container, "apks")
         self.assertEqual(len(info.splits), 3)
         self.assertEqual(info.manifest["package"], "com.example.trial")
+
+
+class TestEmulatorCommand(unittest.TestCase):
+    def test_cold_boot_skips_snapshots_and_clamps_memory(self):
+        with patch.object(devices, "emulator_path", return_value="emulator"):
+            cmd = devices.build_emulator_command(
+                "apkverse", memory_mb=1024, cold_boot=True, headless=False)
+        self.assertIn("-no-snapshot-load", cmd)
+        self.assertIn("-no-snapshot-save", cmd)
+        self.assertEqual(cmd[cmd.index("-memory") + 1], "3072")
+
+    def test_named_snapshot_takes_precedence_over_cold_boot(self):
+        with patch.object(devices, "emulator_path", return_value="emulator"):
+            cmd = devices.build_emulator_command(
+                "apkverse", memory_mb=8192, snapshot="clean", cold_boot=True, headless=False)
+        self.assertIn("-snapshot", cmd)
+        self.assertNotIn("-no-snapshot-load", cmd)
+        self.assertEqual(cmd[cmd.index("-memory") + 1], "4096")
+
+    def test_reset_snapshots_keeps_userdata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            avd_dir = Path(tmp) / "apkverse.avd"
+            (avd_dir / "snapshots" / "default_boot").mkdir(parents=True)
+            (avd_dir / "snapshots" / "default_boot" / "snap.img").write_bytes(b"x")
+            (avd_dir / "userdata.img").write_bytes(b"keep")
+            (avd_dir / "quickbootChoice.ini").write_text("x", encoding="ascii")
+            with patch.dict(os.environ, {"ANDROID_AVD_HOME": tmp}), \
+                    patch.dict(devices._processes, {}, clear=True):
+                res = devices.reset_avd_snapshots("apkverse")
+            self.assertTrue(res["ok"], res)
+            self.assertFalse((avd_dir / "snapshots").exists())
+            self.assertFalse((avd_dir / "quickbootChoice.ini").exists())
+            self.assertTrue((avd_dir / "userdata.img").exists())
 
 
 class TestApi(unittest.TestCase):

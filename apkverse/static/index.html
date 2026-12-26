@@ -137,12 +137,14 @@
       </label>
       <div class="row">
         <label class="fld">Cores <input id="emuCores" type="number" min="1" max="8" value="2" /></label>
-        <label class="fld">RAM MB <input id="emuMemory" type="number" min="1024" max="8192" step="512" value="2048" /></label>
+        <label class="fld">RAM MB <input id="emuMemory" type="number" min="3072" max="4096" step="512" value="3072" /></label>
       </div>
-      <label class="fld">Snapshot on boot <input id="bootSnapshot" placeholder="(none)" /></label>
+      <label class="fld"><input id="coldBoot" type="checkbox" checked /> Cold boot — skip snapshots (prevents recurring “System UI isn't responding” loops; slower boots)</label>
+      <label class="fld">Snapshot on boot <input id="bootSnapshot" placeholder="(none) — overrides cold boot" /></label>
       <button class="btn primary block" id="startEmuBtn" type="button">▶ Start emulator</button>
       <button class="btn block" id="stopEmuBtn" type="button">■ Stop emulator</button>
-      <p class="muted small">Create the AVD once with <code>setup.ps1</code> (or Android Studio Device Manager), then start it here. Boot takes 1–3 min first time; snapshots make later boots seconds.</p>
+      <button class="btn block" id="resetSnapBtn" type="button">🧹 Clear snapshots (repair System UI loops)</button>
+      <p class="muted small">Create the AVD once with <code>setup.ps1</code> (or Android Studio Device Manager), then start it here. Cold boots take 1–3 min but can't restore a corrupt snapshot. If popups already loop: Stop → Clear snapshots → Start (apps/data are kept).</p>
     </section>
 
     <section class="card">

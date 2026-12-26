@@ -85,6 +85,7 @@ function applySettingsToForm() {
   if (s.gpu_mode) $("#gpuMode").value = s.gpu_mode;
   if (s.emulator_cores) $("#emuCores").value = s.emulator_cores;
   if (s.emulator_memory) $("#emuMemory").value = s.emulator_memory;
+  if (s.cold_boot !== undefined) $("#coldBoot").checked = !(s.cold_boot === false || s.cold_boot === "false");
   if (s.stream_url) $("#streamUrl").value = s.stream_url;
 }
 
@@ -380,6 +381,7 @@ async function startEmulator() {
         avd_name: $("#avdName").value.trim() || "apkverse",
         gpu_mode: $("#gpuMode").value,
         snapshot: $("#bootSnapshot").value.trim() || null,
+        cold_boot: $("#coldBoot").checked,
       }),
     });
     const res = r.result;
@@ -414,6 +416,27 @@ async function stopEmulator() {
   btn.textContent = "■ Stop emulator";
 }
 
+async function resetEmulatorSnapshots() {
+  const btn = $("#resetSnapBtn");
+  btn.disabled = true;
+  btn.textContent = "Clearing…";
+  try {
+    const r = await api("/api/emulator/reset-snapshots", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: $("#avdName").value.trim() || "apkverse" }),
+    });
+    const res = r.result;
+    if (res.ok) {
+      const n = (res.removed || []).length;
+      toast(n ? `Cleared ${n} snapshot item(s). Now Start emulator (cold boot).` : "No snapshot state found — nothing to clear.", "ok", 6000);
+    } else {
+      toast(`Could not clear snapshots: ${res.error || "unknown error"}`, "bad", 7000);
+    }
+  } catch (err) { toast(err.message, "bad"); }
+  btn.disabled = false;
+  btn.textContent = "🧹 Clear snapshots (repair System UI loops)";
+}
+
 async function saveSettingsFromForm() {
   try {
     await api("/api/settings", {
@@ -422,7 +445,8 @@ async function saveSettingsFromForm() {
         avd_name: $("#avdName").value.trim(),
         gpu_mode: $("#gpuMode").value,
         emulator_cores: Number($("#emuCores").value) || 2,
-        emulator_memory: Number($("#emuMemory").value) || 2048,
+        emulator_memory: Number($("#emuMemory").value) || 3072,
+        cold_boot: $("#coldBoot").checked,
         stream_url: $("#streamUrl").value.trim(),
       }),
     });
@@ -491,6 +515,7 @@ function init() {
 
   $("#startEmuBtn").addEventListener("click", startEmulator);
   $("#stopEmuBtn").addEventListener("click", stopEmulator);
+  $("#resetSnapBtn").addEventListener("click", resetEmulatorSnapshots);
   $("#saveStreamBtn").addEventListener("click", async () => {
     await saveSettingsFromForm();
     toast("Stream URL saved", "ok", 2500);

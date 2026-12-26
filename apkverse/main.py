@@ -44,7 +44,8 @@ DEFAULT_SETTINGS = {
     "avd_name": "apkverse",
     "gpu_mode": "auto",
     "emulator_cores": "2",
-    "emulator_memory": "2048",
+    "emulator_memory": "3072",
+    "cold_boot": "true",
     "headless": "false",
 }
 
@@ -54,6 +55,15 @@ app = FastAPI(title="APKverse (private)", version="1.0.0")
 def settings() -> dict:
     merged = dict(DEFAULT_SETTINGS)
     merged.update(store.all_settings())
+    # Older installs saved 2048 MB, which makes the Google Play image's
+    # System UI ANR-loop under memory pressure. Coerce into the stable band
+    # (the form re-saves the corrected value on the next emulator start).
+    try:
+        mem = int(merged.get("emulator_memory"))
+    except (TypeError, ValueError):
+        mem = devices.MIN_EMULATOR_MEMORY_MB
+    merged["emulator_memory"] = str(
+        max(devices.MIN_EMULATOR_MEMORY_MB, min(devices.MAX_EMULATOR_MEMORY_MB, mem)))
     return merged
 
 
@@ -73,6 +83,7 @@ class SettingsIn(BaseModel):
     gpu_mode: str | None = None
     emulator_cores: int | None = None
     emulator_memory: int | None = None
+    cold_boot: bool | None = None
     headless: bool | None = None
 
 
@@ -98,6 +109,7 @@ class EmulatorStart(BaseModel):
     gpu_mode: str | None = None
     snapshot: str | None = None
     headless: bool | None = None
+    cold_boot: bool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -308,10 +320,12 @@ def emulator_start(payload: EmulatorStart | None = None):
         avd_name=payload.avd_name or cfg.get("avd_name", "apkverse"),
         gpu_mode=payload.gpu_mode or cfg.get("gpu_mode", "auto"),
         cores=_safe_int(cfg.get("emulator_cores"), 2),
-        memory_mb=_safe_int(cfg.get("emulator_memory"), 2048),
+        memory_mb=_safe_int(cfg.get("emulator_memory"), devices.MIN_EMULATOR_MEMORY_MB),
         snapshot=payload.snapshot,
         headless=(payload.headless if payload.headless is not None
                   else cfg.get("headless") != "false"),
+        cold_boot=(payload.cold_boot if payload.cold_boot is not None
+                   else cfg.get("cold_boot") != "false"),
     )
     return {"result": result, "devices": devices.list_devices()}
 
@@ -319,6 +333,13 @@ def emulator_start(payload: EmulatorStart | None = None):
 @app.post("/api/emulator/stop")
 def emulator_stop():
     return {"result": devices.stop_emulator(), "devices": devices.list_devices()}
+
+
+@app.post("/api/emulator/reset-snapshots")
+def emulator_reset_snapshots(payload: DeviceAction):
+    cfg = settings()
+    result = devices.reset_avd_snapshots(payload.name or cfg.get("avd_name", "apkverse"))
+    return {"result": result, "devices": devices.list_devices()}
 
 
 @app.get("/api/emulator/snapshots")
