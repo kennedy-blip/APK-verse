@@ -85,6 +85,9 @@ function applySettingsToForm() {
   if (s.gpu_mode) $("#gpuMode").value = s.gpu_mode;
   if (s.emulator_cores) $("#emuCores").value = s.emulator_cores;
   if (s.emulator_memory) $("#emuMemory").value = s.emulator_memory;
+  if (s.cold_boot !== undefined) $("#coldBoot").checked = !(s.cold_boot === false || s.cold_boot === "false");
+  if (s.emulator_fullscreen !== undefined) $("#emuFullscreen").checked = !(s.emulator_fullscreen === false || s.emulator_fullscreen === "false");
+  if (s.soft_keyboard !== undefined) $("#softKeyboard").checked = !(s.soft_keyboard === false || s.soft_keyboard === "false");
   if (s.stream_url) $("#streamUrl").value = s.stream_url;
 }
 
@@ -325,6 +328,23 @@ async function forceStopApp() {
   } catch (err) { toast(err.message, "bad"); }
 }
 
+async function applyGuestTweaks() {
+  try {
+    const r = await api("/api/device/apply-tweaks", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ serial: serial(), soft_keyboard: $("#softKeyboard").checked }),
+    });
+    if (r.ok) {
+      const kb = $("#softKeyboard").checked
+        ? "tap a text field — the on-screen keyboard should appear"
+        : "physical-keyboard mode: click the emulator window, then just type";
+      toast(`Sound/keyboard fix applied (media volume ${r.media_level ?? "?"}). Now ${kb}.`, "ok", 7000);
+    } else {
+      toast(`Fix failed: ${r.error || "device not ready — wait for the home screen, then retry"}`, "bad", 6000);
+    }
+  } catch (err) { toast(err.message, "bad"); }
+}
+
 async function refreshInstalled() {
   const box = $("#installedList");
   try {
@@ -349,6 +369,19 @@ async function updateStreamFromSelection() {
   if ($("#streamPlaceholder").classList.contains("hidden")) return; // already connected
 }
 
+async function streamerReachable(url) {
+  try {
+    const origin = new URL(url).origin;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2500);
+    await fetch(`${origin}/`, { mode: "no-cors", signal: ctrl.signal });
+    clearTimeout(timer);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function connectStream(packageName) {
   try {
     const qs = new URLSearchParams();
@@ -356,6 +389,10 @@ async function connectStream(packageName) {
     const pkg = packageName || state.apps.find((a) => a.id === state.selectedId)?.package;
     if (pkg) qs.set("package", pkg);
     const data = await api(`/api/stream/url?${qs.toString()}`);
+    if (!(await streamerReachable(data.url))) {
+      toast(`Browser streamer isn't running at ${new URL(data.url).origin} (connection refused). The emulator window works without it — or start ws-scrcpy-plus (Docker) and try Connect again.`, "bad", 9000);
+      return;
+    }
     const frame = $("#streamFrame");
     frame.src = data.url;
     $("#streamPlaceholder").classList.add("hidden");
@@ -380,6 +417,8 @@ async function startEmulator() {
         avd_name: $("#avdName").value.trim() || "apkverse",
         gpu_mode: $("#gpuMode").value,
         snapshot: $("#bootSnapshot").value.trim() || null,
+        cold_boot: $("#coldBoot").checked,
+        emulator_fullscreen: $("#emuFullscreen").checked,
       }),
     });
     const res = r.result;
@@ -414,6 +453,27 @@ async function stopEmulator() {
   btn.textContent = "■ Stop emulator";
 }
 
+async function resetEmulatorSnapshots() {
+  const btn = $("#resetSnapBtn");
+  btn.disabled = true;
+  btn.textContent = "Clearing…";
+  try {
+    const r = await api("/api/emulator/reset-snapshots", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: $("#avdName").value.trim() || "apkverse" }),
+    });
+    const res = r.result;
+    if (res.ok) {
+      const n = (res.removed || []).length;
+      toast(n ? `Cleared ${n} snapshot item(s). Now Start emulator (cold boot).` : "No snapshot state found — nothing to clear.", "ok", 6000);
+    } else {
+      toast(`Could not clear snapshots: ${res.error || "unknown error"}`, "bad", 7000);
+    }
+  } catch (err) { toast(err.message, "bad"); }
+  btn.disabled = false;
+  btn.textContent = "🧹 Clear snapshots (repair System UI loops)";
+}
+
 async function saveSettingsFromForm() {
   try {
     await api("/api/settings", {
@@ -422,7 +482,10 @@ async function saveSettingsFromForm() {
         avd_name: $("#avdName").value.trim(),
         gpu_mode: $("#gpuMode").value,
         emulator_cores: Number($("#emuCores").value) || 2,
-        emulator_memory: Number($("#emuMemory").value) || 2048,
+        emulator_memory: Number($("#emuMemory").value) || 3072,
+        cold_boot: $("#coldBoot").checked,
+        emulator_fullscreen: $("#emuFullscreen").checked,
+        soft_keyboard: $("#softKeyboard").checked,
         stream_url: $("#streamUrl").value.trim(),
       }),
     });
@@ -457,6 +520,10 @@ function init() {
     const qs = new URLSearchParams();
     if (serial()) qs.set("serial", serial());
     const data = await api(`/api/stream/url?${qs.toString()}`);
+    if (!(await streamerReachable(data.url))) {
+      toast(`Browser streamer isn't running at ${new URL(data.url).origin} (connection refused). The emulator window works without it — or start ws-scrcpy-plus (Docker) first.`, "bad", 9000);
+      return;
+    }
     window.open(data.url, "_blank", "noreferrer");
   });
   $("#desktopScrcpyBtn").addEventListener("click", async () => {
@@ -488,9 +555,11 @@ function init() {
   document.querySelectorAll("[data-key]").forEach((b) =>
     b.addEventListener("click", () => sendKey(b.dataset.key)));
   $("#forceStopBtn").addEventListener("click", forceStopApp);
+  $("#applyTweaksBtn").addEventListener("click", applyGuestTweaks);
 
   $("#startEmuBtn").addEventListener("click", startEmulator);
   $("#stopEmuBtn").addEventListener("click", stopEmulator);
+  $("#resetSnapBtn").addEventListener("click", resetEmulatorSnapshots);
   $("#saveStreamBtn").addEventListener("click", async () => {
     await saveSettingsFromForm();
     toast("Stream URL saved", "ok", 2500);

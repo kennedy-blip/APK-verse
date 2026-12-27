@@ -14,6 +14,9 @@ from pathlib import Path
 _TMP = tempfile.mkdtemp(prefix="apkverse-test-")
 os.environ["APKVERSE_DATA"] = _TMP
 
+from unittest.mock import patch  # noqa: E402
+
+from apkverse import devices  # noqa: E402
 from apkverse.apkanalyzer import analyse_bytes, parse_axml  # noqa: E402
 
 
@@ -140,6 +143,119 @@ class TestAnalyzer(unittest.TestCase):
         self.assertEqual(info.container, "apks")
         self.assertEqual(len(info.splits), 3)
         self.assertEqual(info.manifest["package"], "com.example.trial")
+
+
+class TestEmulatorCommand(unittest.TestCase):
+    def test_cold_boot_skips_snapshots_and_clamps_memory(self):
+        with patch.object(devices, "emulator_path", return_value="emulator"):
+            cmd = devices.build_emulator_command(
+                "apkverse", memory_mb=1024, cold_boot=True, headless=False)
+        self.assertIn("-no-snapshot-load", cmd)
+        self.assertIn("-no-snapshot-save", cmd)
+        self.assertEqual(cmd[cmd.index("-memory") + 1], "3072")
+
+    def test_named_snapshot_takes_precedence_over_cold_boot(self):
+        with patch.object(devices, "emulator_path", return_value="emulator"):
+            cmd = devices.build_emulator_command(
+                "apkverse", memory_mb=8192, snapshot="clean", cold_boot=True, headless=False)
+        self.assertIn("-snapshot", cmd)
+        self.assertNotIn("-no-snapshot-load", cmd)
+        self.assertEqual(cmd[cmd.index("-memory") + 1], "4096")
+
+    def test_reset_snapshots_keeps_userdata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            avd_dir = Path(tmp) / "apkverse.avd"
+            (avd_dir / "snapshots" / "default_boot").mkdir(parents=True)
+            (avd_dir / "snapshots" / "default_boot" / "snap.img").write_bytes(b"x")
+            (avd_dir / "userdata.img").write_bytes(b"keep")
+            (avd_dir / "quickbootChoice.ini").write_text("x", encoding="ascii")
+            with patch.dict(os.environ, {"ANDROID_AVD_HOME": tmp}), \
+                    patch.dict(devices._processes, {}, clear=True):
+                res = devices.reset_avd_snapshots("apkverse")
+            self.assertTrue(res["ok"], res)
+            self.assertFalse((avd_dir / "snapshots").exists())
+            self.assertFalse((avd_dir / "quickbootChoice.ini").exists())
+            self.assertTrue((avd_dir / "userdata.img").exists())
+
+
+    def test_volume_buttons_drive_media_stream(self):
+        calls = []
+
+        def fake(*args, serial=None, timeout=30):
+            calls.append(args)
+            return {"ok": True, "stdout": "Volume for stream 3 is 6 (max 25)",
+                    "stderr": "", "error": None}
+
+        with patch.object(devices, "_adb", side_effect=fake), \
+                patch.object(devices, "resolve_serial", return_value="emulator-5554"):
+            res = devices.send_keyevent("VOLUME_UP")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["method"], "media-volume")
+        self.assertIn("--adj", calls[0])
+
+    def test_apply_guest_tweaks_sets_ime_and_media_volume(self):
+        calls = []
+
+        def fake(*args, serial=None, timeout=15):
+            calls.append(args)
+            if "--get" in args:
+                return {"ok": True, "stdout": "Volume for stream 3 is 0 (max 25)",
+                        "stderr": "", "error": None}
+            if args[:3] == ("shell", "settings", "get"):
+                value = "1" if "show_ime_with_hard_keyboard" in args else \
+                    "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME"
+                return {"ok": True, "stdout": value + "\n", "stderr": "", "error": None}
+            return {"ok": True, "stdout": "", "stderr": "", "error": None}
+
+        with patch.object(devices, "_adb", side_effect=fake), \
+                patch.object(devices, "resolve_serial", return_value="emulator-5554"):
+            res = devices.apply_guest_tweaks("emulator-5554")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["show_ime_with_hard_keyboard"], "1")
+        self.assertTrue(any("--set" in c for c in calls))
+
+
+    def test_physical_keyboard_mode_hides_soft_ime(self):
+        calls = []
+
+        def fake(*args, serial=None, timeout=15):
+            calls.append(" ".join(args))
+            if "--get" in args:
+                return {"ok": True, "stdout": "Volume for stream 3 is 5 (max 25)",
+                        "stderr": "", "error": None}
+            if args[:3] == ("shell", "settings", "get"):
+                return {"ok": True, "stdout": "0\n", "stderr": "", "error": None}
+            return {"ok": True, "stdout": "", "stderr": "", "error": None}
+
+        with patch.object(devices, "_adb", side_effect=fake), \
+                patch.object(devices, "resolve_serial", return_value="emulator-5554"):
+            res = devices.apply_guest_tweaks("emulator-5554", show_soft_keyboard=False)
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["soft_keyboard"])
+        self.assertTrue(any("show_ime_with_hard_keyboard 0" in c for c in calls))
+
+    def test_windows_audio_backend_is_probed_not_guessed(self):
+        with patch.object(devices, "emulator_path", return_value="emulator"), \
+                patch.object(devices, "_run", return_value={
+                    "ok": True, "stdout": "backends: wasapi directsound", "stderr": ""}), \
+                patch.object(devices, "_audio_args_cache", None), \
+                patch("apkverse.devices.platform.system", return_value="Windows"):
+            args = devices._host_audio_args()
+        self.assertEqual(args, ["-audio-out", "wasapi", "-audio-in", "wasapi"])
+
+    def test_hardware_links_enforced_in_avd_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            avd_dir = Path(tmp) / "apkverse.avd"
+            avd_dir.mkdir(parents=True)
+            config = avd_dir / "config.ini"
+            config.write_text("hw.keyboard=no\nhw.screen.width=720\n", encoding="ascii")
+            with patch.dict(os.environ, {"ANDROID_AVD_HOME": tmp}):
+                changed = devices._ensure_avd_hardware_links("apkverse")
+            text = config.read_text(encoding="ascii")
+        self.assertEqual(set(changed), {"hw.keyboard", "hw.audioInput", "hw.audioOutput"})
+        self.assertIn("hw.keyboard=yes", text)
+        self.assertIn("hw.audioOutput=yes", text)
+        self.assertIn("hw.screen.width=720", text)
 
 
 class TestApi(unittest.TestCase):
