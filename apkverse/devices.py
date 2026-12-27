@@ -156,6 +156,62 @@ def _adb(*args, serial=None, timeout=120):
     return _run(cmd, timeout=timeout)
 
 
+def apply_guest_tweaks(serial=None) -> dict:
+    """Apply persistent in-guest fixes after boot (idempotent).
+
+    - show_ime_with_hard_keyboard=1: Android hides the on-screen keyboard
+      whenever it thinks a hardware keyboard is attached — the emulator
+      always reports one, so text fields never pop the soft keyboard up.
+      This one secure setting makes the IME appear anyway (stored in /data,
+      so it survives cold boots).
+    - animations off: software rendering on a dual-core host feels far more
+      responsive without window/transition animation scales.
+    - media stream (3) volume: if it reads 0, raise it — video apps play to
+      STREAM_MUSIC, and a zeroed media stream is silent no matter what the
+      ringtone volume says.
+    """
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected"}
+    commands = [
+        ("shell", "settings", "put", "secure", "show_ime_with_hard_keyboard", "1"),
+        ("shell", "settings", "put", "global", "window_animation_scale", "0"),
+        ("shell", "settings", "put", "global", "transition_animation_scale", "0"),
+        ("shell", "settings", "put", "global", "animator_duration_scale", "0"),
+    ]
+    results = []
+    ok = True
+    for cmd in commands:
+        res = _adb(*cmd, serial=serial, timeout=15)
+        ok = ok and bool(res["ok"])
+        results.append({"command": " ".join(cmd[1:]), "ok": res["ok"],
+                        "detail": _last_line(res)})
+
+    def _media_level() -> int | None:
+        res = _adb("shell", "media", "volume", "--get", "--stream", "3",
+                   serial=serial, timeout=15)
+        text = (res.get("stdout") or "") + (res.get("stderr") or "")
+        m = re.search(r"(?:is|:)\s*(\d+)", text)
+        return int(m.group(1)) if m else None
+
+    media_level = _media_level()
+    media_ok = media_level is not None and media_level > 0
+    if not media_ok:
+        set_res = _adb("shell", "media", "volume", "--show", "--stream", "3",
+                       "--set", "12", serial=serial, timeout=15)
+        media_level = _media_level()
+        media_ok = bool(set_res["ok"]) or (media_level or 0) > 0
+
+    ime_res = _adb("shell", "settings", "get", "secure",
+                   "show_ime_with_hard_keyboard", serial=serial, timeout=15)
+    default_res = _adb("shell", "settings", "get", "secure",
+                       "default_input_method", serial=serial, timeout=15)
+    return {"ok": ok and media_ok, "serial": serial, "results": results,
+            "media_level": media_level,
+            "show_ime_with_hard_keyboard": (ime_res.get("stdout") or "").strip(),
+            "default_input_method": (default_res.get("stdout") or "").strip()}
+
+
 def wait_for_boot_completed(serial, timeout=120) -> bool:
     """Poll until Android reports boot completed. adb shows the device long
     before the OS is ready; during boot shell commands fail with
@@ -165,6 +221,10 @@ def wait_for_boot_completed(serial, timeout=120) -> bool:
     while time.time() < deadline:
         res = _adb("shell", "getprop", "sys.boot_completed", serial=serial, timeout=10)
         if (res.get("stdout") or "").strip() == "1":
+            try:
+                apply_guest_tweaks(serial)
+            except Exception:
+                pass
             return True
         err = ((res.get("stderr") or "") + (res.get("error") or "")).lower()
         if adb and "offline" in err:
@@ -319,15 +379,26 @@ KEYEVENTS = {
 
 
 def send_keyevent(key: str, serial=None) -> dict:
-    code = KEYEVENTS.get(key.upper())
+    key_name = (key or "").upper()
+    code = KEYEVENTS.get(key_name)
     if code is None:
         return {"ok": False, "error": f"unknown key: {key}"}
     serial = resolve_serial(serial)
     if not serial:
         return {"ok": False, "error": "no device connected"}
+    if key_name in ("VOLUME_UP", "VOLUME_DOWN"):
+        # Drive STREAM_MUSIC (video/audio apps) directly and show the volume
+        # UI; a plain VOLUME_* keyevent can be swallowed by fullscreen apps
+        # or routed to the ring/voice stream instead.
+        adj = "raise" if key_name == "VOLUME_UP" else "lower"
+        res = _adb("shell", "media", "volume", "--show", "--stream", "3",
+                   "--adj", adj, serial=serial, timeout=30)
+        if res["ok"]:
+            return {"ok": True, "serial": serial, "key": key_name, "code": code,
+                    "method": "media-volume", "detail": _last_line(res)}
     res = _adb("shell", "input", "keyevent", code, serial=serial, timeout=30)
-    return {"ok": res["ok"], "serial": serial, "key": key.upper(), "code": code,
-            "detail": _last_line(res)}
+    return {"ok": res["ok"], "serial": serial, "key": key_name, "code": code,
+            "method": "keyevent", "detail": _last_line(res)}
 
 
 def set_rotation(landscape: bool, serial=None) -> dict:
@@ -383,9 +454,28 @@ def snapshot_save(name: str, serial=None) -> dict:
 _processes: dict = {}
 
 
+MIN_EMULATOR_MEMORY_MB = 3072
+MAX_EMULATOR_MEMORY_MB = 4096
+
+
+def _clamp_memory_mb(memory_mb) -> int:
+    """Keep the Google Play image in its stable RAM band.
+
+    Below 3072 MB, Play services + System UI on this image repeatedly trip
+    low-memory kills and ANR dialogs ("System UI isn't responding") on an
+    8 GB host; above 4096 MB the guest starts pressuring the host instead.
+    """
+    try:
+        value = int(memory_mb)
+    except (TypeError, ValueError):
+        value = MIN_EMULATOR_MEMORY_MB
+    return max(MIN_EMULATOR_MEMORY_MB, min(MAX_EMULATOR_MEMORY_MB, value))
+
+
 def build_emulator_command(avd_name: str, gpu_mode: str = "auto", cores: int = 2,
-                           memory_mb: int = 2048, snapshot: str | None = None,
-                           headless: bool = True) -> list:
+                           memory_mb: int = MIN_EMULATOR_MEMORY_MB,
+                           snapshot: str | None = None,
+                           headless: bool = True, cold_boot: bool = False) -> list:
     emu = emulator_path()
     if not emu:
         raise FileNotFoundError("Android Emulator not found — install via Android Studio SDK Manager")
@@ -394,12 +484,17 @@ def build_emulator_command(avd_name: str, gpu_mode: str = "auto", cores: int = 2
     # NOTE: no "-no-boot-animation" flag - emulator 37 removed it and exits
     # immediately with "unknown option" (code 1) when it is present.
     cmd = [emu, "-avd", avd_name, "-gpu", gpu_mode,
-           "-cores", str(cores), "-memory", str(memory_mb),
+           "-cores", str(cores), "-memory", str(_clamp_memory_mb(memory_mb)),
            "-accel", "on"]
     if headless:
         cmd.append("-no-window")
     if snapshot:
         cmd += ["-snapshot", snapshot]
+    elif cold_boot:
+        # A quick-boot snapshot left behind by an abrupt shutdown can restore
+        # a half-dead System UI on every boot. Cold-booting (load nothing,
+        # save nothing) breaks that loop permanently; boots are slower.
+        cmd += ["-no-snapshot-load", "-no-snapshot-save"]
     return cmd
 
 
@@ -420,14 +515,63 @@ def _log_tail(path: Path, lines: int = 15) -> str:
 _emulator_log_handle = None
 
 
-def start_emulator(avd_name: str, gpu_mode="auto", cores=2, memory_mb=2048,
-                   snapshot=None, headless=True) -> dict:
+def _maximize_emulator_window(avd_name: str) -> bool:
+    """Best-effort: maximize the emulator's main window (Windows only).
+
+    The emulator window opens small on laptop screens; maximizing the MAIN
+    window (not the Extended Controls one) makes the default display usable
+    without touching guest resolution/performance settings.
+    """
+    if platform.system() != "Windows":
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        candidates: list[tuple[int, int]] = []
+        enum_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if not length:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value or ""
+            low = title.lower()
+            name = (avd_name or "").lower()
+            if "android emulator" in low or (name and name in low):
+                score = 0
+                if name and name in low:
+                    score += 2
+                if "extended controls" in low:
+                    score -= 5
+                candidates.append((score, int(hwnd)))
+            return True
+
+        user32.EnumWindows(enum_type(_cb), 0)
+        if not candidates:
+            return False
+        candidates.sort(reverse=True)
+        user32.ShowWindow(candidates[0][1], 3)  # SW_MAXIMIZE
+        return True
+    except Exception:
+        return False
+
+
+def start_emulator(avd_name: str, gpu_mode="auto", cores=2,
+                   memory_mb=MIN_EMULATOR_MEMORY_MB,
+                   snapshot=None, headless=True, cold_boot=False,
+                   fullscreen: bool = False) -> dict:
     global _emulator_log_handle
     if "emulator" in _processes and _processes["emulator"].poll() is None:
         return {"ok": True, "already_running": True, "pid": _processes["emulator"].pid,
                 "command": _processes["emulator"].args, "log": str(_emulator_log_path())}
     try:
-        cmd = build_emulator_command(avd_name, gpu_mode, cores, memory_mb, snapshot, headless)
+        cmd = build_emulator_command(avd_name, gpu_mode, cores, memory_mb, snapshot, headless,
+                                     cold_boot=cold_boot)
     except FileNotFoundError as exc:
         return {"ok": False, "error": str(exc), "log": str(_emulator_log_path())}
     # Pin SDK roots from the emulator's own location so the child finds the
@@ -471,8 +615,15 @@ def start_emulator(avd_name: str, gpu_mode="auto", cores=2, memory_mb=2048,
         return {"ok": False,
                 "error": f"emulator exited immediately (code {proc.returncode}).{hint}",
                 "command": cmd, "log": str(log_path), "log_tail": tail}
+    maximized = False
+    if fullscreen and not headless:
+        for _ in range(10):
+            if _maximize_emulator_window(avd_name):
+                maximized = True
+                break
+            time.sleep(0.5)
     return {"ok": True, "already_running": False, "pid": proc.pid, "command": cmd,
-            "log": str(log_path)}
+            "log": str(log_path), "maximized": maximized}
 
 
 def stop_emulator() -> dict:
@@ -496,6 +647,36 @@ def stop_emulator() -> dict:
         stopped = True
     _processes.pop("emulator", None)
     return {"ok": True, "stopped": stopped, "log": str(_emulator_log_path())}
+
+
+def reset_avd_snapshots(avd_name: str) -> dict:
+    """Delete quick-boot snapshot state (repair for wedged System UI loops).
+
+    Only snapshot files are removed; installed apps and /data are untouched.
+    The emulator must be stopped first (the hub tracks its own child).
+    """
+    proc = _processes.get("emulator")
+    if proc is not None and proc.poll() is None:
+        return {"ok": False, "error": "stop the emulator first, then clear snapshots"}
+    clean = (avd_name or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", clean):
+        return {"ok": False, "error": f"invalid AVD name: {avd_name!r}"}
+    avd_home = os.environ.get("ANDROID_AVD_HOME")
+    base = Path(avd_home) if avd_home else Path.home() / ".android" / "avd"
+    avd_dir = base / f"{clean}.avd"
+    removed: list[str] = []
+    try:
+        snapshots = avd_dir / "snapshots"
+        if snapshots.is_dir():
+            shutil.rmtree(snapshots)
+            removed.append(str(snapshots))
+        choice = avd_dir / "quickbootChoice.ini"
+        if choice.is_file():
+            choice.unlink()
+            removed.append(str(choice))
+    except OSError as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "avd_name": clean}
+    return {"ok": True, "avd_name": clean, "dir": str(avd_dir), "removed": removed}
 
 
 def launch_scrcpy(serial=None, package: str | None = None, max_size: int = 1024) -> dict:
