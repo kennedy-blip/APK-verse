@@ -29,7 +29,8 @@ Chrome (this UI, localhost:8799)
   └─ Control panel ─► FastAPI ─► adb (install / launch / keys / rotate / snapshots / logcat)
 
 Android Emulator: x86_64 Google Play image (Play services + ARM translation), lean AVD
-(2 cores / 2048 MB) sized for an 8 GB host. Desktop scrcpy window also supported.
+(2 cores / 3072 MB, cold-boot by default) sized for an 8 GB host. Desktop
+scrcpy window also supported.
 ```
 
 Streaming itself is delegated to proven open-source tools (ws-scrcpy family / scrcpy);
@@ -78,6 +79,13 @@ suspects: host-GPU mode instability on old Intel drivers (switch GPU mode back
 to `auto`), host RAM pressure (keep guest RAM ≤ 3072 MB on an 8 GB PC), or a
 corrupt quick-boot snapshot (stop the emulator, delete
 `%USERPROFILE%\.android\avd\apkverse.avd\snapshots`, then start again).
+
+Recurring **“System UI isn't responding”** popups in every app are the guest
+starving or restoring a corrupt quick-boot snapshot. The hub now prevents both
+by default: guest RAM is clamped to 3072–4096 MB and boots are cold
+(`-no-snapshot-load -no-snapshot-save`). To repair an already-wedged AVD:
+**■ Stop emulator → 🧹 Clear snapshots** in the hub (apps/data are kept), then
+start again. You can re-enable snapshot boots by unchecking *Cold boot*.
 
 ### Browser streamer (ws-scrcpy-plus)
 
