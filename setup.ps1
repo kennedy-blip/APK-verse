@@ -282,7 +282,7 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
                     # Fallback: avdmanager refused a valid image (seen in the
                     # wild with newer tool versions). An AVD is just config.ini
                     # + apkverse.ini - write them directly (Pixel 6 profile,
-                    # 2 cores / 2048 MB RAM, leaner 720p screen to stay light
+                    # 2 cores / 3072 MB RAM, leaner 720p screen to stay light
                     # on a dual-core PC with software rendering).
                     Warn "avdmanager did not create the AVD - writing config.ini manually."
                     $mp = $image -split ";"
@@ -296,7 +296,7 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
                         "PlayStore.enabled=$playEnabled",
                         "abi.type=x86_64",
                         "avd.ini.displayname=APKverse",
-                        "disk.dataPartition.size=6442450944",
+                        "disk.dataPartition.size=12884901888",
                         "fastboot.chosenSnapshotFile=",
                         "fastboot.forceColdBoot=no",
                         "fastboot.forceFastBoot=yes",
@@ -317,7 +317,7 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
                         "hw.keyboard=yes",
                         "hw.lcd.density=320",
                         "hw.mainKeys=no",
-                        "hw.ramSize=2048",
+                        "hw.ramSize=3072",
                         "hw.screen.height=1600",
                         "hw.screen.width=720",
                         "hw.sensors.orientation=yes",
