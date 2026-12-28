@@ -238,10 +238,42 @@ class TestEmulatorCommand(unittest.TestCase):
         with patch.object(devices, "emulator_path", return_value="emulator"), \
                 patch.object(devices, "_run", return_value={
                     "ok": True, "stdout": "backends: wasapi directsound", "stderr": ""}), \
-                patch.object(devices, "_audio_args_cache", None), \
+                patch.object(devices, "_audio_help_cache", None), \
                 patch("apkverse.devices.platform.system", return_value="Windows"):
             args = devices._host_audio_args()
         self.assertEqual(args, ["-audio-out", "wasapi", "-audio-in", "wasapi"])
+
+    def test_audio_backend_auto_skips_unoffered_backends(self):
+        # Help offers only directsound: auto must pick it, and an explicit
+        # wasapi request must yield no flags (never guess a backend flag).
+        with patch.object(devices, "emulator_path", return_value="emulator"), \
+                patch.object(devices, "_run", return_value={
+                    "ok": True, "stdout": "backends: directsound", "stderr": ""}), \
+                patch.object(devices, "_audio_help_cache", None), \
+                patch("apkverse.devices.platform.system", return_value="Windows"):
+            self.assertEqual(devices._host_audio_args("auto"),
+                             ["-audio-out", "directsound", "-audio-in", "directsound"])
+            self.assertEqual(devices._host_audio_args("wasapi"), [])
+
+    def test_guest_tweaks_apply_display_override(self):
+        calls = []
+
+        def fake(*args, serial=None, timeout=15):
+            calls.append(" ".join(args))
+            if "--get" in args:
+                return {"ok": True, "stdout": "Volume for stream 3 is 9 (max 25)",
+                        "stderr": "", "error": None}
+            if args[:3] == ("shell", "settings", "get"):
+                return {"ok": True, "stdout": "1\n", "stderr": "", "error": None}
+            return {"ok": True, "stdout": "", "stderr": "", "error": None}
+
+        with patch.object(devices, "_adb", side_effect=fake), \
+                patch.object(devices, "resolve_serial", return_value="emulator-5554"):
+            res = devices.apply_guest_tweaks("emulator-5554", display_preset="1080p")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["display_width"], res["display_height"]), (1080, 2400))
+        self.assertTrue(any("wm size 1080x2400" in c for c in calls))
+        self.assertTrue(any("wm density 420" in c for c in calls))
 
     def test_hardware_links_enforced_in_avd_config(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -255,7 +287,26 @@ class TestEmulatorCommand(unittest.TestCase):
         self.assertEqual(set(changed), {"hw.keyboard", "hw.audioInput", "hw.audioOutput"})
         self.assertIn("hw.keyboard=yes", text)
         self.assertIn("hw.audioOutput=yes", text)
+        # Mic input is forced OFF: passthrough renegotiation is a classic
+        # cause of media stutter-then-silence while notifications still play.
+        self.assertIn("hw.audioInput=no", text)
         self.assertIn("hw.screen.width=720", text)
+
+    def test_avd_display_profile_replaces_hvga_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            avd_dir = Path(tmp) / "apkverse.avd"
+            avd_dir.mkdir(parents=True)
+            config = avd_dir / "config.ini"
+            config.write_text(
+                "hw.lcd.width=320\nhw.lcd.height=480\nhw.lcd.density=160\n",
+                encoding="ascii")
+            with patch.dict(os.environ, {"ANDROID_AVD_HOME": tmp}):
+                changed = devices._ensure_avd_display("apkverse", "720p")
+            text = config.read_text(encoding="ascii")
+        self.assertEqual(set(changed), {"hw.lcd.width", "hw.lcd.height", "hw.lcd.density"})
+        self.assertIn("hw.lcd.width=720", text)
+        self.assertIn("hw.lcd.height=1600", text)
+        self.assertIn("hw.lcd.density=320", text)
 
 
 class TestApi(unittest.TestCase):

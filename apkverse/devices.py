@@ -156,7 +156,8 @@ def _adb(*args, serial=None, timeout=120):
     return _run(cmd, timeout=timeout)
 
 
-def apply_guest_tweaks(serial=None, show_soft_keyboard: bool = True) -> dict:
+def apply_guest_tweaks(serial=None, show_soft_keyboard: bool = True,
+                       display_preset: str = "720p") -> dict:
     """Apply persistent in-guest fixes after boot (idempotent).
 
     - show_ime_with_hard_keyboard: Android hides the on-screen keyboard
@@ -179,6 +180,15 @@ def apply_guest_tweaks(serial=None, show_soft_keyboard: bool = True) -> dict:
         ("shell", "settings", "put", "global", "window_animation_scale", "0"),
         ("shell", "settings", "put", "global", "transition_animation_scale", "0"),
         ("shell", "settings", "put", "global", "animator_duration_scale", "0"),
+    ]
+    # Logical display override matching the AVD hardware preset (persists in
+    # /data across reboots; `wm size reset` would clear it). This enlarges
+    # the rendered UI immediately on a running emulator; the matching
+    # config.ini patch at start keeps the physical panel in sync.
+    _dw, _dh, _dd = _display_preset_values(display_preset)
+    commands += [
+        ("shell", "wm", "size", f"{_dw}x{_dh}"),
+        ("shell", "wm", "density", str(_dd)),
     ]
     results = []
     ok = True
@@ -209,11 +219,14 @@ def apply_guest_tweaks(serial=None, show_soft_keyboard: bool = True) -> dict:
                        "default_input_method", serial=serial, timeout=15)
     return {"ok": ok and media_ok, "serial": serial, "results": results,
             "soft_keyboard": bool(show_soft_keyboard), "media_level": media_level,
+            "display_preset": (display_preset or "720p").strip().lower(),
+            "display_width": _dw, "display_height": _dh,
             "show_ime_with_hard_keyboard": (ime_res.get("stdout") or "").strip(),
             "default_input_method": (default_res.get("stdout") or "").strip()}
 
 
-def wait_for_boot_completed(serial, timeout=120, show_soft_keyboard: bool = True) -> bool:
+def wait_for_boot_completed(serial, timeout=120, show_soft_keyboard: bool = True,
+                            display_preset: str = "720p") -> bool:
     """Poll until Android reports boot completed. adb shows the device long
     before the OS is ready; during boot shell commands fail with
     "device offline" (adbd restarts several times)."""
@@ -223,7 +236,8 @@ def wait_for_boot_completed(serial, timeout=120, show_soft_keyboard: bool = True
         res = _adb("shell", "getprop", "sys.boot_completed", serial=serial, timeout=10)
         if (res.get("stdout") or "").strip() == "1":
             try:
-                apply_guest_tweaks(serial, show_soft_keyboard=show_soft_keyboard)
+                apply_guest_tweaks(serial, show_soft_keyboard=show_soft_keyboard,
+                                   display_preset=display_preset)
             except Exception:
                 pass
             return True
@@ -248,11 +262,13 @@ def list_installed(serial=None) -> dict:
             "error": res.get("error") or (None if res["ok"] else (res.get("stderr") or "pm failed"))}
 
 
-def install_apk(stored_path: Path, serial=None, show_soft_keyboard: bool = True) -> dict:
+def install_apk(stored_path: Path, serial=None, show_soft_keyboard: bool = True,
+                display_preset: str = "720p") -> dict:
     serial = resolve_serial(serial)
     if not serial:
         return {"ok": False, "error": "no device connected", "detail": ""}
-    if not wait_for_boot_completed(serial, show_soft_keyboard=show_soft_keyboard):
+    if not wait_for_boot_completed(serial, show_soft_keyboard=show_soft_keyboard,
+                                   display_preset=display_preset):
         return {"ok": False, "error": "device not ready (still booting/offline) after 120s",
                 "serial": serial, "detail": "wait for the Android home screen, then retry"}
     name = stored_path.name.lower()
@@ -336,11 +352,13 @@ def _resolve_launch_component(package: str, serial) -> str | None:
     return None
 
 
-def launch_package(package: str, serial=None, show_soft_keyboard: bool = True) -> dict:
+def launch_package(package: str, serial=None, show_soft_keyboard: bool = True,
+                   display_preset: str = "720p") -> dict:
     serial = resolve_serial(serial)
     if not serial:
         return {"ok": False, "error": "no device connected"}
-    if not wait_for_boot_completed(serial, show_soft_keyboard=show_soft_keyboard):
+    if not wait_for_boot_completed(serial, show_soft_keyboard=show_soft_keyboard,
+                                   display_preset=display_preset):
         return {"ok": False, "error": "device not ready (still booting/offline) after 120s",
                 "serial": serial, "method": None, "component": None,
                 "detail": "wait for the Android home screen, then retry"}
@@ -458,6 +476,20 @@ _processes: dict = {}
 MIN_EMULATOR_MEMORY_MB = 3072
 MAX_EMULATOR_MEMORY_MB = 4096
 
+# Guest display presets (width, height, density). 720p is the default:
+# a real phone-class panel (not the HVGA 320x480 fallback some hand-made
+# AVD configs end up with) without the render cost of 1080p under
+# SwiftShader on a dual-core host.
+DISPLAY_PRESETS = {
+    "720p": (720, 1600, 320),
+    "1080p": (1080, 2400, 420),
+    "540p": (540, 1200, 240),
+}
+
+
+def _display_preset_values(name: str | None) -> tuple[int, int, int]:
+    return DISPLAY_PRESETS.get((name or "").strip().lower(), DISPLAY_PRESETS["720p"])
+
 
 def _clamp_memory_mb(memory_mb) -> int:
     """Keep the Google Play image in its stable RAM band.
@@ -473,35 +505,48 @@ def _clamp_memory_mb(memory_mb) -> int:
     return max(MIN_EMULATOR_MEMORY_MB, min(MAX_EMULATOR_MEMORY_MB, value))
 
 
-_audio_args_cache: list[str] | None = None
+_audio_help_cache: str | None = None
 
 
-def _host_audio_args() -> list[str]:
-    """Explicit Windows WASAPI host-audio routing, only if this emulator
-    build actually offers it (probed via `-help-audio`, never guessed —
-    an unknown flag makes emulator 37 exit immediately)."""
-    global _audio_args_cache
-    if _audio_args_cache is not None:
-        return list(_audio_args_cache)
-    args: list[str] = []
-    if platform.system() == "Windows":
-        emu = emulator_path()
-        if emu:
-            try:
-                res = _run([emu, "-help-audio"], timeout=10)
-                text = ((res.get("stdout") or "") + (res.get("stderr") or "")).lower()
-            except Exception:
-                text = ""
-            if "wasapi" in text:
-                args = ["-audio-out", "wasapi", "-audio-in", "wasapi"]
-    _audio_args_cache = args
-    return list(args)
+def _emulator_audio_help_text() -> str:
+    global _audio_help_cache
+    if _audio_help_cache is not None:
+        return _audio_help_cache
+    text = ""
+    emu = emulator_path()
+    if emu:
+        try:
+            res = _run([emu, "-help-audio"], timeout=10)
+            text = ((res.get("stdout") or "") + (res.get("stderr") or "")).lower()
+        except Exception:
+            text = ""
+    _audio_help_cache = text
+    return text
+
+
+def _host_audio_args(backend: str = "auto") -> list[str]:
+    """Explicit Windows host-audio routing, only for backends this emulator
+    build actually offers (probed via `-help-audio`, never guessed — the
+    -audio-in/-audio-out flags are deprecated in current builds: ignored
+    with a warning, or rejected as unknown options, which makes emulator
+    37 exit immediately). "auto" prefers WASAPI, then DirectSound, then SDL.
+    """
+    if platform.system() != "Windows":
+        return []
+    text = _emulator_audio_help_text()
+    want = (backend or "auto").strip().lower()
+    candidates = [want] if want != "auto" else ["wasapi", "directsound", "sdl"]
+    for cand in candidates:
+        if cand and cand in text:
+            return ["-audio-out", cand, "-audio-in", cand]
+    return []
 
 
 def build_emulator_command(avd_name: str, gpu_mode: str = "auto", cores: int = 2,
                            memory_mb: int = MIN_EMULATOR_MEMORY_MB,
                            snapshot: str | None = None,
-                           headless: bool = True, cold_boot: bool = False) -> list:
+                           headless: bool = True, cold_boot: bool = False,
+                           audio_backend: str = "auto") -> list:
     emu = emulator_path()
     if not emu:
         raise FileNotFoundError("Android Emulator not found — install via Android Studio SDK Manager")
@@ -512,7 +557,7 @@ def build_emulator_command(avd_name: str, gpu_mode: str = "auto", cores: int = 2
     cmd = [emu, "-avd", avd_name, "-gpu", gpu_mode,
            "-cores", str(cores), "-memory", str(_clamp_memory_mb(memory_mb)),
            "-accel", "on"]
-    cmd += _host_audio_args()
+    cmd += _host_audio_args(audio_backend)
     if headless:
         cmd.append("-no-window")
     if snapshot:
@@ -591,15 +636,17 @@ def _maximize_emulator_window(avd_name: str) -> bool:
 def start_emulator(avd_name: str, gpu_mode="auto", cores=2,
                    memory_mb=MIN_EMULATOR_MEMORY_MB,
                    snapshot=None, headless=True, cold_boot=False,
-                   fullscreen: bool = False) -> dict:
+                   fullscreen: bool = False, audio_backend: str = "auto",
+                   display_preset: str = "720p") -> dict:
     global _emulator_log_handle
     if "emulator" in _processes and _processes["emulator"].poll() is None:
         return {"ok": True, "already_running": True, "pid": _processes["emulator"].pid,
                 "command": _processes["emulator"].args, "log": str(_emulator_log_path())}
     linked = _ensure_avd_hardware_links(avd_name)
+    display_set = _ensure_avd_display(avd_name, display_preset)
     try:
         cmd = build_emulator_command(avd_name, gpu_mode, cores, memory_mb, snapshot, headless,
-                                     cold_boot=cold_boot)
+                                     cold_boot=cold_boot, audio_backend=audio_backend)
     except FileNotFoundError as exc:
         return {"ok": False, "error": str(exc), "log": str(_emulator_log_path())}
     # Pin SDK roots from the emulator's own location so the child finds the
@@ -651,7 +698,8 @@ def start_emulator(avd_name: str, gpu_mode="auto", cores=2,
                 break
             time.sleep(0.5)
     return {"ok": True, "already_running": False, "pid": proc.pid, "command": cmd,
-            "log": str(log_path), "maximized": maximized, "hardware_links": linked}
+            "log": str(log_path), "maximized": maximized, "hardware_links": linked,
+            "display_profile": display_set}
 
 
 def stop_emulator() -> dict:
@@ -677,11 +725,9 @@ def stop_emulator() -> dict:
     return {"ok": True, "stopped": stopped, "log": str(_emulator_log_path())}
 
 
-def _ensure_avd_hardware_links(avd_name: str) -> list[str]:
-    """Force the host<->guest hardware links in config.ini on (stopped AVD):
-    physical keyboard forwarding + microphone/speaker passthrough. An AVD
-    created with hw.keyboard=no (or audio off) can never use the host
-    keyboard/speakers no matter what the guest settings say."""
+def _patch_avd_config(avd_name: str, wanted: dict) -> list[str]:
+    """Set key=value pairs in an AVD's config.ini (stopped AVD only).
+    Returns the keys that were changed/added."""
     clean = (avd_name or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", clean):
         return []
@@ -690,7 +736,6 @@ def _ensure_avd_hardware_links(avd_name: str) -> list[str]:
     config = base / f"{clean}.avd" / "config.ini"
     if not config.is_file():
         return []
-    wanted = {"hw.keyboard": "yes", "hw.audioInput": "yes", "hw.audioOutput": "yes"}
     try:
         lines = config.read_text(errors="replace").splitlines()
     except OSError:
@@ -718,6 +763,34 @@ def _ensure_avd_hardware_links(avd_name: str) -> list[str]:
         except OSError:
             return []
     return changed
+
+
+def _ensure_avd_hardware_links(avd_name: str) -> list[str]:
+    """Force the host<->guest hardware links in config.ini (stopped AVD):
+    physical keyboard forwarding (hw.keyboard) + speaker playback
+    (hw.audioOutput). Mic input is deliberately OFF: microphone passthrough
+    opens the host audio device twice and is a classic cause of media
+    stutter-then-silence (notifications still play), so apps get clean,
+    sustained playback through the speakers. An AVD created with
+    hw.keyboard=no can never use the host keyboard no matter what the
+    guest settings say."""
+    return _patch_avd_config(avd_name, {
+        "hw.keyboard": "yes",
+        "hw.audioOutput": "yes",
+        "hw.audioInput": "no",
+    })
+
+
+def _ensure_avd_display(avd_name: str, preset: str = "720p") -> list[str]:
+    """Pin the AVD's physical LCD profile (hw.lcd.*) to the selected preset.
+    Some hand-made AVD configs fall back to HVGA 320x480; this replaces that
+    with a real phone panel. Only the stopped AVD's config is touched."""
+    width, height, density = _display_preset_values(preset)
+    return _patch_avd_config(avd_name, {
+        "hw.lcd.width": str(width),
+        "hw.lcd.height": str(height),
+        "hw.lcd.density": str(density),
+    })
 
 
 def reset_avd_snapshots(avd_name: str) -> dict:

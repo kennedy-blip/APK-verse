@@ -48,6 +48,8 @@ DEFAULT_SETTINGS = {
     "cold_boot": "true",
     "emulator_fullscreen": "true",
     "soft_keyboard": "true",
+    "audio_backend": "auto",
+    "display_preset": "720p",
     "headless": "false",
 }
 
@@ -81,6 +83,23 @@ def _soft_keyboard(payload=None) -> bool:
     return settings().get("soft_keyboard") != "false"
 
 
+def _display_preset(payload=None) -> str:
+    """Guest display preset (720p default). Payload wins, then the saved
+    setting; unknown values fall back to 720p inside devices.py."""
+    val = getattr(payload, "display_preset", None) if payload is not None else None
+    if val:
+        return str(val)
+    return str(settings().get("display_preset") or "720p")
+
+
+def _audio_backend(payload=None) -> str:
+    """Host audio backend (auto default). Payload wins, then the setting."""
+    val = getattr(payload, "audio_backend", None) if payload is not None else None
+    if val:
+        return str(val)
+    return str(settings().get("audio_backend") or "auto")
+
+
 def _safe_int(value, fallback):
     try:
         return int(value)
@@ -100,6 +119,8 @@ class SettingsIn(BaseModel):
     cold_boot: bool | None = None
     emulator_fullscreen: bool | None = None
     soft_keyboard: bool | None = None
+    audio_backend: str | None = None
+    display_preset: str | None = None
     headless: bool | None = None
 
 
@@ -119,6 +140,7 @@ class DeviceAction(BaseModel):
     name: str | None = None
     max_size: int | None = None
     soft_keyboard: bool | None = None
+    display_preset: str | None = None
 
 
 class EmulatorStart(BaseModel):
@@ -128,6 +150,8 @@ class EmulatorStart(BaseModel):
     headless: bool | None = None
     cold_boot: bool | None = None
     emulator_fullscreen: bool | None = None
+    audio_backend: str | None = None
+    display_preset: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +280,8 @@ def install_app(app_id: int, payload: DeviceAction | None = None):
     if not path.is_file():
         raise HTTPException(404, "stored APK file missing on disk")
     serial = payload.serial if payload else None
-    result = devices.install_apk(path, serial=serial, show_soft_keyboard=_soft_keyboard(payload))
+    result = devices.install_apk(path, serial=serial, show_soft_keyboard=_soft_keyboard(payload),
+                                 display_preset=_display_preset(payload))
     status = f"{'OK' if result.get('ok') else 'FAIL'}: {result.get('detail') or result.get('error') or ''}"
     store.update_app(app_id, last_install_status=status[:500])
     return {"result": result, "app": store.get_app(app_id)}
@@ -271,7 +296,8 @@ def launch_app(app_id: int, payload: DeviceAction | None = None):
         raise HTTPException(422, "package name unknown for this app — manifest parse may have failed")
     serial = payload.serial if payload else None
     result = devices.launch_package(rec["package"], serial=serial,
-                                    show_soft_keyboard=_soft_keyboard(payload))
+                                    show_soft_keyboard=_soft_keyboard(payload),
+                                    display_preset=_display_preset(payload))
     if result.get("ok"):
         store.update_app(app_id, last_launched_at=time.time(),
                          launch_count=int(rec.get("launch_count") or 0) + 1)
@@ -301,7 +327,8 @@ def keyevent(payload: DeviceAction):
 @app.post("/api/device/apply-tweaks")
 def apply_tweaks(payload: DeviceAction):
     return devices.apply_guest_tweaks(serial=payload.serial,
-                                      show_soft_keyboard=_soft_keyboard(payload))
+                                      show_soft_keyboard=_soft_keyboard(payload),
+                                      display_preset=_display_preset(payload))
 
 
 @app.post("/api/device/rotate")
@@ -323,7 +350,8 @@ def launch_package(payload: DeviceAction):
     if not payload.package:
         raise HTTPException(422, "package required")
     return devices.launch_package(payload.package, serial=payload.serial,
-                                  show_soft_keyboard=_soft_keyboard(payload))
+                                  show_soft_keyboard=_soft_keyboard(payload),
+                                  display_preset=_display_preset(payload))
 
 
 @app.post("/api/device/force-stop")
@@ -354,6 +382,8 @@ def emulator_start(payload: EmulatorStart | None = None):
                    else cfg.get("cold_boot") != "false"),
         fullscreen=(payload.emulator_fullscreen if payload.emulator_fullscreen is not None
                     else cfg.get("emulator_fullscreen") != "false"),
+        audio_backend=_audio_backend(payload),
+        display_preset=_display_preset(payload),
     )
     return {"result": result, "devices": devices.list_devices()}
 

@@ -143,6 +143,21 @@
       <label class="fld"><input id="coldBoot" type="checkbox" checked /> Cold boot — skip snapshots (prevents recurring “System UI isn't responding” loops; slower boots)</label>
       <label class="fld"><input id="emuFullscreen" type="checkbox" checked /> Maximize emulator window on start (larger default display)</label>
       <label class="fld"><input id="softKeyboard" type="checkbox" checked /> Show on-screen keyboard (uncheck = your physical keyboard only)</label>
+      <label class="fld">Display size
+        <select id="displayPreset">
+          <option value="720p">720p — 720×1600 (recommended)</option>
+          <option value="1080p">1080p — 1080×2400 (heavier)</option>
+          <option value="540p">540p — 540×1200 (lighter)</option>
+        </select>
+      </label>
+      <label class="fld">Speaker backend (Windows)
+        <select id="audioBackend">
+          <option value="auto">Auto — WASAPI, else DirectSound/SLD (recommended)</option>
+          <option value="wasapi">WASAPI</option>
+          <option value="directsound">DirectSound</option>
+          <option value="sdl">SDL</option>
+        </select>
+      </label>
       <label class="fld">Snapshot on boot <input id="bootSnapshot" placeholder="(none) — overrides cold boot" /></label>
       <button class="btn primary block" id="startEmuBtn" type="button">▶ Start emulator</button>
       <button class="btn block" id="stopEmuBtn" type="button">■ Stop emulator</button>

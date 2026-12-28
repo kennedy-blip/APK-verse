@@ -87,6 +87,20 @@ by default: guest RAM is clamped to 3072–4096 MB and boots are cold
 **■ Stop emulator → 🧹 Clear snapshots** in the hub (apps/data are kept), then
 start again. You can re-enable snapshot boots by unchecking *Cold boot*.
 
+**Display too small (HVGA 320×480)?** Hand-made AVD configs can fall back to a
+tiny panel. The hub's **Display size** setting (default 720p = 720×1600)
+rewrites the AVD's `hw.lcd.*` profile at start and applies a matching
+`wm size`/`wm density` override in the guest — after a restart the primary
+display matches the secondary one. Pick 540p if rendering feels heavy.
+
+**Media audio stutters then goes silent (notifications fine)?** Sustained
+playback dies when the emulator also opens the microphone path. The hub now
+runs playback-only (`hw.audioInput=no`) and routes speakers through a probed
+Windows backend (**Speaker backend**: Auto = WASAPI → DirectSound → SDL,
+only flags the installed emulator actually offers). If sound is still broken,
+check Windows sound settings: set the output device to 48 000 Hz, and disable
+"enhancements"/exclusive-mode control for it.
+
 ### Browser streamer (ws-scrcpy-plus)
 
 The phone screen needs a streamer process. Easiest free path (needs Docker Desktop, which
@@ -128,7 +142,8 @@ No streamer handy? **scrcpy window** button opens the desktop scrcpy viewer inst
 
 Settings persist in `data/apkverse.db` (right panel + `POST /api/settings`):
 stream URL, AVD name (default `apkverse`), GPU mode (`auto`/`host`/`swiftshader_indirect`),
-emulator cores/memory, headless on/off.
+emulator cores/memory, headless on/off, display preset (`720p`/`1080p`/`540p`),
+speaker backend (`auto`/`wasapi`/`directsound`/`sdl`), soft-keyboard on/off.
 
 Environment overrides: `APKVERSE_DATA` (data dir), `APKVERSE_ADB`, `APKVERSE_EMULATOR`,
 `APKVERSE_SCRCPY` (explicit tool paths). Tool auto-detection checks PATH, `ANDROID_HOME`,

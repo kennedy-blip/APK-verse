@@ -88,6 +88,8 @@ function applySettingsToForm() {
   if (s.cold_boot !== undefined) $("#coldBoot").checked = !(s.cold_boot === false || s.cold_boot === "false");
   if (s.emulator_fullscreen !== undefined) $("#emuFullscreen").checked = !(s.emulator_fullscreen === false || s.emulator_fullscreen === "false");
   if (s.soft_keyboard !== undefined) $("#softKeyboard").checked = !(s.soft_keyboard === false || s.soft_keyboard === "false");
+  if (s.display_preset) $("#displayPreset").value = s.display_preset;
+  if (s.audio_backend) $("#audioBackend").value = s.audio_backend;
   if (s.stream_url) $("#streamUrl").value = s.stream_url;
 }
 
@@ -332,13 +334,13 @@ async function applyGuestTweaks() {
   try {
     const r = await api("/api/device/apply-tweaks", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ serial: serial(), soft_keyboard: $("#softKeyboard").checked }),
+      body: JSON.stringify({ serial: serial(), soft_keyboard: $("#softKeyboard").checked, display_preset: $("#displayPreset").value }),
     });
     if (r.ok) {
       const kb = $("#softKeyboard").checked
         ? "tap a text field — the on-screen keyboard should appear"
         : "physical-keyboard mode: click the emulator window, then just type";
-      toast(`Sound/keyboard fix applied (media volume ${r.media_level ?? "?"}). Now ${kb}.`, "ok", 7000);
+      toast(`Fix applied (media volume ${r.media_level ?? "?"}, display enlarged to ${r.display_width ?? "?"}×${r.display_height ?? "?"}) — now ${kb}.`, "ok", 7000);
     } else {
       toast(`Fix failed: ${r.error || "device not ready — wait for the home screen, then retry"}`, "bad", 6000);
     }
@@ -419,6 +421,8 @@ async function startEmulator() {
         snapshot: $("#bootSnapshot").value.trim() || null,
         cold_boot: $("#coldBoot").checked,
         emulator_fullscreen: $("#emuFullscreen").checked,
+        audio_backend: $("#audioBackend").value,
+        display_preset: $("#displayPreset").value,
       }),
     });
     const res = r.result;
@@ -486,6 +490,8 @@ async function saveSettingsFromForm() {
         cold_boot: $("#coldBoot").checked,
         emulator_fullscreen: $("#emuFullscreen").checked,
         soft_keyboard: $("#softKeyboard").checked,
+        audio_backend: $("#audioBackend").value,
+        display_preset: $("#displayPreset").value,
         stream_url: $("#streamUrl").value.trim(),
       }),
     });
