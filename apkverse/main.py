@@ -44,7 +44,7 @@ DEFAULT_SETTINGS = {
     "avd_name": "apkverse",
     "gpu_mode": "auto",
     "emulator_cores": "2",
-    "emulator_memory": "3072",
+    "emulator_memory": "4096",
     "cold_boot": "true",
     "emulator_fullscreen": "true",
     "soft_keyboard": "true",
@@ -152,6 +152,7 @@ class EmulatorStart(BaseModel):
     emulator_fullscreen: bool | None = None
     audio_backend: str | None = None
     display_preset: str | None = None
+    soft_keyboard: bool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -331,6 +332,11 @@ def apply_tweaks(payload: DeviceAction):
                                       display_preset=_display_preset(payload))
 
 
+@app.post("/api/device/diagnose-audio")
+def diagnose_audio(payload: DeviceAction):
+    return devices.diagnose_audio(serial=payload.serial)
+
+
 @app.post("/api/device/rotate")
 def rotate(payload: DeviceAction):
     if payload.landscape is None:
@@ -384,6 +390,7 @@ def emulator_start(payload: EmulatorStart | None = None):
                     else cfg.get("emulator_fullscreen") != "false"),
         audio_backend=_audio_backend(payload),
         display_preset=_display_preset(payload),
+        soft_keyboard=_soft_keyboard(payload),
     )
     return {"result": result, "devices": devices.list_devices()}
 

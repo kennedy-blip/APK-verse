@@ -347,6 +347,21 @@ async function applyGuestTweaks() {
   } catch (err) { toast(err.message, "bad"); }
 }
 
+async function diagnoseAudio() {
+  const out = $("#logcatOut");
+  try {
+    out.hidden = false;
+    out.textContent = "reading guest audio routing (streams, output device, offload)…";
+    const r = await api("/api/device/diagnose-audio", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ serial: serial() }),
+    });
+    out.textContent = r.ok ? r.text : (r.error || "no device — start the emulator first");
+    out.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    toast(r.ok ? "Speaker diagnosis printed below — send it to me if sound is still broken" : "Diagnosis failed: no device", r.ok ? "ok" : "bad", 6000);
+  } catch (err) { toast(err.message, "bad"); }
+}
+
 async function refreshInstalled() {
   const box = $("#installedList");
   try {
@@ -427,7 +442,8 @@ async function startEmulator() {
     });
     const res = r.result;
     if (res.ok) {
-      toast(`Emulator starting (pid ${res.pid}). Wait ~30–90s for boot, then Refresh devices.`, "ok", 7000);
+      const spk = res.audio_env && res.audio_env.QEMU_AUDIO_OUT_DRV ? ` Speaker: ${res.audio_env.QEMU_AUDIO_OUT_DRV} (playback-only).` : "";
+      toast(`Emulator starting (pid ${res.pid}).${spk} Wait ~30–90s for boot, then Refresh devices.`, "ok", 7000);
       saveSettingsFromForm();
     } else {
       let msg = `Could not start emulator: ${res.error || "unknown error"}`;
@@ -486,7 +502,7 @@ async function saveSettingsFromForm() {
         avd_name: $("#avdName").value.trim(),
         gpu_mode: $("#gpuMode").value,
         emulator_cores: Number($("#emuCores").value) || 2,
-        emulator_memory: Number($("#emuMemory").value) || 3072,
+        emulator_memory: Number($("#emuMemory").value) || 4096,
         cold_boot: $("#coldBoot").checked,
         emulator_fullscreen: $("#emuFullscreen").checked,
         soft_keyboard: $("#softKeyboard").checked,
@@ -562,6 +578,7 @@ function init() {
     b.addEventListener("click", () => sendKey(b.dataset.key)));
   $("#forceStopBtn").addEventListener("click", forceStopApp);
   $("#applyTweaksBtn").addEventListener("click", applyGuestTweaks);
+  $("#diagnoseAudioBtn").addEventListener("click", diagnoseAudio);
 
   $("#startEmuBtn").addEventListener("click", startEmulator);
   $("#stopEmuBtn").addEventListener("click", stopEmulator);

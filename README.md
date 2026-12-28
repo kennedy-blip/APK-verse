@@ -29,7 +29,7 @@ Chrome (this UI, localhost:8799)
   └─ Control panel ─► FastAPI ─► adb (install / launch / keys / rotate / snapshots / logcat)
 
 Android Emulator: x86_64 Google Play image (Play services + ARM translation), lean AVD
-(2 cores / 3072 MB, cold-boot by default) sized for an 8 GB host. Desktop
+(2 cores / 4096 MB, cold-boot by default) sized for an 8 GB host. Desktop
 scrcpy window also supported.
 ```
 
@@ -76,13 +76,13 @@ Never port-forward 8799 (or any streamer port) to the internet.
 If the emulator ever shuts down abruptly, check the tail of
 `data\logs\emulator.log` — the last `ERROR` lines name the cause. Usual
 suspects: host-GPU mode instability on old Intel drivers (switch GPU mode back
-to `auto`), host RAM pressure (keep guest RAM ≤ 3072 MB on an 8 GB PC), or a
+to `auto`), host RAM pressure (keep guest RAM ≤ 4096 MB on an 8 GB PC), or a
 corrupt quick-boot snapshot (stop the emulator, delete
 `%USERPROFILE%\.android\avd\apkverse.avd\snapshots`, then start again).
 
 Recurring **“System UI isn't responding”** popups in every app are the guest
 starving or restoring a corrupt quick-boot snapshot. The hub now prevents both
-by default: guest RAM is clamped to 3072–4096 MB and boots are cold
+by default: guest RAM is clamped to 4096–6144 MB and boots are cold
 (`-no-snapshot-load -no-snapshot-save`). To repair an already-wedged AVD:
 **■ Stop emulator → 🧹 Clear snapshots** in the hub (apps/data are kept), then
 start again. You can re-enable snapshot boots by unchecking *Cold boot*.
@@ -94,12 +94,16 @@ rewrites the AVD's `hw.lcd.*` profile at start and applies a matching
 display matches the secondary one. Pick 540p if rendering feels heavy.
 
 **Media audio stutters then goes silent (notifications fine)?** Sustained
-playback dies when the emulator also opens the microphone path. The hub now
-runs playback-only (`hw.audioInput=no`) and routes speakers through a probed
-Windows backend (**Speaker backend**: Auto = WASAPI → DirectSound → SDL,
-only flags the installed emulator actually offers). If sound is still broken,
-check Windows sound settings: set the output device to 48 000 Hz, and disable
-"enhancements"/exclusive-mode control for it.
+playback dies when the emulator also opens the microphone path or the guest
+audio HAL wedges. The hub now runs playback-only (`hw.audioInput=no` +
+`QEMU_AUDIO_IN_DRV=none`), forces the speaker backend through the documented
+`QEMU_AUDIO_OUT_DRV` env var (**Speaker backend**: Auto = WASAPI →
+DirectSound → SDL, only values the installed emulator actually offers — the
+old `-audio-out` flags are deprecated and ignored), applies the guest tweaks
+automatically at every boot (even when you tap app icons directly), and
+restarts the guest audioserver to clear a wedged HAL. If sound is still
+broken, press **🔊 Diagnose speaker** and check Windows sound settings:
+output device at 48 000 Hz, "enhancements"/exclusive-mode control off.
 
 ### Browser streamer (ws-scrcpy-plus)
 
@@ -142,7 +146,7 @@ No streamer handy? **scrcpy window** button opens the desktop scrcpy viewer inst
 
 Settings persist in `data/apkverse.db` (right panel + `POST /api/settings`):
 stream URL, AVD name (default `apkverse`), GPU mode (`auto`/`host`/`swiftshader_indirect`),
-emulator cores/memory, headless on/off, display preset (`720p`/`1080p`/`540p`),
+emulator cores/memory (4096–6144 MB band), headless on/off, display preset (`720p`/`1080p`/`540p`),
 speaker backend (`auto`/`wasapi`/`directsound`/`sdl`), soft-keyboard on/off.
 
 Environment overrides: `APKVERSE_DATA` (data dir), `APKVERSE_ADB`, `APKVERSE_EMULATOR`,

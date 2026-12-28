@@ -101,6 +101,7 @@
       <span class="tsep"></span>
       <button class="tbtn" id="forceStopBtn" type="button" title="Force-stop the selected app">■ Stop app</button>
       <button class="tbtn" id="applyTweaksBtn" type="button" title="Show on-screen keyboard + fix media volume">⌨ Sound/keyboard fix</button>
+      <button class="tbtn" id="diagnoseAudioBtn" type="button" title="Print guest audio routing (stream volumes, output device, offload) to the log below">🔊 Diagnose speaker</button>
     </div>
 
     <div class="official-tiles">
@@ -138,7 +139,7 @@
       </label>
       <div class="row">
         <label class="fld">Cores <input id="emuCores" type="number" min="1" max="8" value="2" /></label>
-        <label class="fld">RAM MB <input id="emuMemory" type="number" min="3072" max="4096" step="512" value="3072" /></label>
+        <label class="fld">RAM MB (4096 recommended on 8 GB PCs) <input id="emuMemory" type="number" min="4096" max="6144" step="512" value="4096" /></label>
       </div>
       <label class="fld"><input id="coldBoot" type="checkbox" checked /> Cold boot — skip snapshots (prevents recurring “System UI isn't responding” loops; slower boots)</label>
       <label class="fld"><input id="emuFullscreen" type="checkbox" checked /> Maximize emulator window on start (larger default display)</label>

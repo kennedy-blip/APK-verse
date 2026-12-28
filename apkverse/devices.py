@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -156,6 +157,30 @@ def _adb(*args, serial=None, timeout=120):
     return _run(cmd, timeout=timeout)
 
 
+def _restart_audioserver(serial) -> bool:
+    """Best-effort reset of the guest audio server (needs emulator root).
+
+    The goldfish audio HAL can wedge after boot: media streams stutter for
+    a few seconds, then go silent while video continues and short
+    notification sounds still play. Restarting audioserver clears that
+    state. Silently skipped when adb/root is unavailable."""
+    adb = adb_path()
+    if not adb or not serial:
+        return False
+    try:
+        res = _run([adb, "-s", serial, "root"], timeout=15)
+        text = ((res.get("stdout") or "") + (res.get("stderr") or "")).lower()
+        if "cannot" in text or "error" in text:
+            return False
+        time.sleep(2)  # adbd restarts as root; device reappears shortly
+        r1 = _adb("shell", "stop", "audioserver", serial=serial, timeout=15)
+        time.sleep(1)
+        r2 = _adb("shell", "start", "audioserver", serial=serial, timeout=15)
+        return bool(r1.get("ok") and r2.get("ok"))
+    except Exception:
+        return False
+
+
 def apply_guest_tweaks(serial=None, show_soft_keyboard: bool = True,
                        display_preset: str = "720p") -> dict:
     """Apply persistent in-guest fixes after boot (idempotent).
@@ -170,6 +195,12 @@ def apply_guest_tweaks(serial=None, show_soft_keyboard: bool = True,
     - media stream (3) volume: if it reads 0, raise it — video apps play to
       STREAM_MUSIC, and a zeroed media stream is silent no matter what the
       ringtone volume says.
+    - background load: always-on Wi-Fi scans off (they storm the wifi
+      service on a 2-core guest) and the cached-apps freezer on, so idle
+      apps stay parked instead of waking threads (fewer "not responding"
+      stalls while a heavy app runs).
+    - audioserver restart (best effort, needs root): clears a wedged
+      goldfish audio HAL behind "media stutters, then silence".
     """
     serial = resolve_serial(serial)
     if not serial:
@@ -180,6 +211,8 @@ def apply_guest_tweaks(serial=None, show_soft_keyboard: bool = True,
         ("shell", "settings", "put", "global", "window_animation_scale", "0"),
         ("shell", "settings", "put", "global", "transition_animation_scale", "0"),
         ("shell", "settings", "put", "global", "animator_duration_scale", "0"),
+        ("shell", "settings", "put", "global", "wifi_scan_always_enabled", "0"),
+        ("shell", "settings", "put", "global", "cached_apps_freezer_enabled", "1"),
     ]
     # Logical display override matching the AVD hardware preset (persists in
     # /data across reboots; `wm size reset` would clear it). This enlarges
@@ -213,16 +246,41 @@ def apply_guest_tweaks(serial=None, show_soft_keyboard: bool = True,
         media_level = _media_level()
         media_ok = bool(set_res["ok"]) or (media_level or 0) > 0
 
+    audio_restarted = _restart_audioserver(serial)
     ime_res = _adb("shell", "settings", "get", "secure",
                    "show_ime_with_hard_keyboard", serial=serial, timeout=15)
     default_res = _adb("shell", "settings", "get", "secure",
                        "default_input_method", serial=serial, timeout=15)
     return {"ok": ok and media_ok, "serial": serial, "results": results,
             "soft_keyboard": bool(show_soft_keyboard), "media_level": media_level,
+            "audioserver_restarted": audio_restarted,
             "display_preset": (display_preset or "720p").strip().lower(),
             "display_width": _dw, "display_height": _dh,
             "show_ime_with_hard_keyboard": (ime_res.get("stdout") or "").strip(),
             "default_input_method": (default_res.get("stdout") or "").strip()}
+
+
+def diagnose_audio(serial=None) -> dict:
+    """Snapshot of the guest audio routing (for silence troubleshooting):
+    stream volumes/output device/focus from `dumpsys audio`, plus the
+    AudioFlinger output summary (look for offload/direct streams there)."""
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected", "text": ""}
+    parts: list[str] = []
+    res = _adb("shell", "dumpsys", "audio", serial=serial, timeout=30)
+    text = res.get("stdout") or ""
+    keywords = ("volume", "stream", "output", "focus", "device",
+                "offload", "muted", "cur:", "state:")
+    keep = [ln.rstrip() for ln in text.splitlines()
+            if any(k in ln.lower() for k in keywords)]
+    parts.append(f"--- dumpsys audio ({len(keep)} relevant lines) ---")
+    parts.extend(keep[:160] if keep else ["(no audio dump lines captured)"])
+    res = _adb("shell", "dumpsys", "media.audio_flinger", serial=serial, timeout=30)
+    text = res.get("stdout") or ""
+    parts.append("--- media.audio_flinger (head) ---")
+    parts.extend(text.splitlines()[:60] or ["(empty)"])
+    return {"ok": True, "serial": serial, "text": "\n".join(parts)}
 
 
 def wait_for_boot_completed(serial, timeout=120, show_soft_keyboard: bool = True,
@@ -473,8 +531,8 @@ def snapshot_save(name: str, serial=None) -> dict:
 _processes: dict = {}
 
 
-MIN_EMULATOR_MEMORY_MB = 3072
-MAX_EMULATOR_MEMORY_MB = 4096
+MIN_EMULATOR_MEMORY_MB = 4096
+MAX_EMULATOR_MEMORY_MB = 6144
 
 # Guest display presets (width, height, density). 720p is the default:
 # a real phone-class panel (not the HVGA 320x480 fallback some hand-made
@@ -494,9 +552,10 @@ def _display_preset_values(name: str | None) -> tuple[int, int, int]:
 def _clamp_memory_mb(memory_mb) -> int:
     """Keep the Google Play image in its stable RAM band.
 
-    Below 3072 MB, Play services + System UI on this image repeatedly trip
+    Below 4096 MB, Play services + System UI on this image repeatedly trip
     low-memory kills and ANR dialogs ("System UI isn't responding") on an
-    8 GB host; above 4096 MB the guest starts pressuring the host instead.
+    8 GB host; the ceiling leaves the host room to breathe (higher values
+    make Windows itself page, which starves the guest vCPUs just as badly).
     """
     try:
         value = int(memory_mb)
@@ -524,22 +583,45 @@ def _emulator_audio_help_text() -> str:
     return text
 
 
-def _host_audio_args(backend: str = "auto") -> list[str]:
-    """Explicit Windows host-audio routing, only for backends this emulator
-    build actually offers (probed via `-help-audio`, never guessed — the
-    -audio-in/-audio-out flags are deprecated in current builds: ignored
-    with a warning, or rejected as unknown options, which makes emulator
-    37 exit immediately). "auto" prefers WASAPI, then DirectSound, then SDL.
-    """
+def _probed_audio_backend(backend: str = "auto") -> str:
+    """Windows audio backend name this emulator build actually offers
+    (probed via `-help-audio`, never guessed), or "" if none match.
+    "auto" prefers WASAPI, then DirectSound, then SDL."""
     if platform.system() != "Windows":
-        return []
+        return ""
     text = _emulator_audio_help_text()
     want = (backend or "auto").strip().lower()
     candidates = [want] if want != "auto" else ["wasapi", "directsound", "sdl"]
     for cand in candidates:
         if cand and cand in text:
-            return ["-audio-out", cand, "-audio-in", cand]
-    return []
+            return cand
+    return ""
+
+
+def _host_audio_args(backend: str = "auto") -> list[str]:
+    """Deprecated-but-harmless command-line flags, kept only when probed.
+    Playback only: no `-audio-in` — the microphone path stays closed
+    (see `_host_audio_env`)."""
+    cand = _probed_audio_backend(backend)
+    return ["-audio-out", cand] if cand else []
+
+
+def _host_audio_env(backend: str = "auto") -> dict:
+    """Force host-speaker routing through the documented QEMU backend env
+    vars. The `-audio-out/-audio-in` flags are deprecated in current
+    emulator builds (ignored with a warning, or rejected as unknown
+    options), so flag-based selection can silently change nothing — the
+    env vars are the supported mechanism. Input is forced to "none"
+    (playback-only): opening the host mic alongside playback is a classic
+    cause of media stutter-then-silence while notifications still play.
+    The output backend is only set when probed as offered."""
+    if platform.system() != "Windows":
+        return {}
+    env = {"QEMU_AUDIO_IN_DRV": "none"}
+    cand = _probed_audio_backend(backend)
+    if cand:
+        env["QEMU_AUDIO_OUT_DRV"] = cand
+    return env
 
 
 def build_emulator_command(avd_name: str, gpu_mode: str = "auto", cores: int = 2,
@@ -637,7 +719,7 @@ def start_emulator(avd_name: str, gpu_mode="auto", cores=2,
                    memory_mb=MIN_EMULATOR_MEMORY_MB,
                    snapshot=None, headless=True, cold_boot=False,
                    fullscreen: bool = False, audio_backend: str = "auto",
-                   display_preset: str = "720p") -> dict:
+                   display_preset: str = "720p", soft_keyboard: bool = True) -> dict:
     global _emulator_log_handle
     if "emulator" in _processes and _processes["emulator"].poll() is None:
         return {"ok": True, "already_running": True, "pid": _processes["emulator"].pid,
@@ -657,6 +739,11 @@ def start_emulator(avd_name: str, gpu_mode="auto", cores=2,
         sdk_root = str(Path(emu).resolve().parent.parent)
         env["ANDROID_SDK_ROOT"] = sdk_root
         env["ANDROID_HOME"] = sdk_root
+    # Force host-speaker routing via the documented QEMU env vars (the
+    # -audio-out/-audio-in flags are deprecated in emulator 37, so the UI
+    # backend choice previously changed nothing). Playback-only input.
+    audio_env = _host_audio_env(audio_backend)
+    env.update(audio_env)
     log_path = _emulator_log_path()
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -697,9 +784,21 @@ def start_emulator(avd_name: str, gpu_mode="auto", cores=2,
                 maximized = True
                 break
             time.sleep(0.5)
+    # Apply guest tweaks automatically once boot completes, even if the
+    # user never clicks Install/Launch (tapping app icons directly after
+    # Start used to skip the media-volume/display/IME fixes entirely).
+    def _boot_watch():
+        try:
+            wait_for_boot_completed(None, timeout=240,
+                                    show_soft_keyboard=soft_keyboard,
+                                    display_preset=display_preset)
+        except Exception:
+            pass
+    threading.Thread(target=_boot_watch, daemon=True,
+                     name="apkverse-boot-watch").start()
     return {"ok": True, "already_running": False, "pid": proc.pid, "command": cmd,
             "log": str(log_path), "maximized": maximized, "hardware_links": linked,
-            "display_profile": display_set}
+            "display_profile": display_set, "audio_env": audio_env}
 
 
 def stop_emulator() -> dict:

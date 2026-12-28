@@ -152,7 +152,7 @@ class TestEmulatorCommand(unittest.TestCase):
                 "apkverse", memory_mb=1024, cold_boot=True, headless=False)
         self.assertIn("-no-snapshot-load", cmd)
         self.assertIn("-no-snapshot-save", cmd)
-        self.assertEqual(cmd[cmd.index("-memory") + 1], "3072")
+        self.assertEqual(cmd[cmd.index("-memory") + 1], "4096")
 
     def test_named_snapshot_takes_precedence_over_cold_boot(self):
         with patch.object(devices, "emulator_path", return_value="emulator"):
@@ -160,7 +160,7 @@ class TestEmulatorCommand(unittest.TestCase):
                 "apkverse", memory_mb=8192, snapshot="clean", cold_boot=True, headless=False)
         self.assertIn("-snapshot", cmd)
         self.assertNotIn("-no-snapshot-load", cmd)
-        self.assertEqual(cmd[cmd.index("-memory") + 1], "4096")
+        self.assertEqual(cmd[cmd.index("-memory") + 1], "6144")
 
     def test_reset_snapshots_keeps_userdata(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -241,7 +241,7 @@ class TestEmulatorCommand(unittest.TestCase):
                 patch.object(devices, "_audio_help_cache", None), \
                 patch("apkverse.devices.platform.system", return_value="Windows"):
             args = devices._host_audio_args()
-        self.assertEqual(args, ["-audio-out", "wasapi", "-audio-in", "wasapi"])
+        self.assertEqual(args, ["-audio-out", "wasapi"])
 
     def test_audio_backend_auto_skips_unoffered_backends(self):
         # Help offers only directsound: auto must pick it, and an explicit
@@ -252,8 +252,38 @@ class TestEmulatorCommand(unittest.TestCase):
                 patch.object(devices, "_audio_help_cache", None), \
                 patch("apkverse.devices.platform.system", return_value="Windows"):
             self.assertEqual(devices._host_audio_args("auto"),
-                             ["-audio-out", "directsound", "-audio-in", "directsound"])
+                             ["-audio-out", "directsound"])
             self.assertEqual(devices._host_audio_args("wasapi"), [])
+
+    def test_audio_env_forces_playback_only_and_probed_output(self):
+        # The env vars are the supported routing mechanism (flags are
+        # deprecated): input always "none", output only when probed.
+        with patch.object(devices, "emulator_path", return_value="emulator"), \
+                patch.object(devices, "_run", return_value={
+                    "ok": True, "stdout": "backends: directsound sdl", "stderr": ""}), \
+                patch.object(devices, "_audio_help_cache", None), \
+                patch("apkverse.devices.platform.system", return_value="Windows"):
+            env_auto = devices._host_audio_env("auto")
+            env_missing = devices._host_audio_env("wasapi")
+        self.assertEqual(env_auto, {"QEMU_AUDIO_IN_DRV": "none",
+                                    "QEMU_AUDIO_OUT_DRV": "directsound"})
+        self.assertEqual(env_missing, {"QEMU_AUDIO_IN_DRV": "none"})
+
+    def test_diagnose_audio_filters_relevant_lines(self):
+        def fake(*args, serial=None, timeout=30):
+            if "media.audio_flinger" in args:
+                return {"ok": True, "stdout": "Output thread 0xa\n sampleRate 48000\n",
+                        "stderr": ""}
+            return {"ok": True, "stdout": "STREAM_MUSIC:\n  - Volume: 12\n  noise line\n",
+                    "stderr": ""}
+
+        with patch.object(devices, "_adb", side_effect=fake), \
+                patch.object(devices, "resolve_serial", return_value="emulator-5554"):
+            res = devices.diagnose_audio("emulator-5554")
+        self.assertTrue(res["ok"], res)
+        self.assertIn("Volume: 12", res["text"])
+        self.assertIn("sampleRate 48000", res["text"])
+        self.assertNotIn("noise line", res["text"])
 
     def test_guest_tweaks_apply_display_override(self):
         calls = []
@@ -271,6 +301,7 @@ class TestEmulatorCommand(unittest.TestCase):
                 patch.object(devices, "resolve_serial", return_value="emulator-5554"):
             res = devices.apply_guest_tweaks("emulator-5554", display_preset="1080p")
         self.assertTrue(res["ok"], res)
+        self.assertIn("audioserver_restarted", res)  # False without adb/root; must not break tweaks
         self.assertEqual((res["display_width"], res["display_height"]), (1080, 2400))
         self.assertTrue(any("wm size 1080x2400" in c for c in calls))
         self.assertTrue(any("wm density 420" in c for c in calls))
