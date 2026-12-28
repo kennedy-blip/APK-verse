@@ -362,6 +362,17 @@ async function diagnoseAudio() {
   } catch (err) { toast(err.message, "bad"); }
 }
 
+async function resetAudio() {
+  try {
+    const r = await api("/api/device/reset-audio", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ serial: serial() }),
+    });
+    toast(r.ok ? "Speaker service restarted — press play again in the app"
+               : `Reset failed: ${r.detail || r.error || "no device"}`, r.ok ? "ok" : "bad", 7000);
+  } catch (err) { toast(err.message, "bad"); }
+}
+
 async function refreshInstalled() {
   const box = $("#installedList");
   try {
@@ -579,6 +590,7 @@ function init() {
   $("#forceStopBtn").addEventListener("click", forceStopApp);
   $("#applyTweaksBtn").addEventListener("click", applyGuestTweaks);
   $("#diagnoseAudioBtn").addEventListener("click", diagnoseAudio);
+  $("#resetAudioBtn").addEventListener("click", resetAudio);
 
   $("#startEmuBtn").addEventListener("click", startEmulator);
   $("#stopEmuBtn").addEventListener("click", stopEmulator);

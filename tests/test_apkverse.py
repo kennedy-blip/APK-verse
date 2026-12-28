@@ -285,6 +285,15 @@ class TestEmulatorCommand(unittest.TestCase):
         self.assertIn("sampleRate 48000", res["text"])
         self.assertNotIn("noise line", res["text"])
 
+    def test_reset_audio_reports_restart(self):
+        with patch.object(devices, "_restart_audioserver", return_value=True), \
+                patch.object(devices, "resolve_serial", return_value="emulator-5554"):
+            res = devices.reset_audio("emulator-5554")
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["audioserver_restarted"])
+        with patch.object(devices, "resolve_serial", return_value=None):
+            self.assertFalse(devices.reset_audio(None)["ok"])
+
     def test_guest_tweaks_apply_display_override(self):
         calls = []
 

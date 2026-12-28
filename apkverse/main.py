@@ -337,6 +337,11 @@ def diagnose_audio(payload: DeviceAction):
     return devices.diagnose_audio(serial=payload.serial)
 
 
+@app.post("/api/device/reset-audio")
+def reset_audio(payload: DeviceAction):
+    return devices.reset_audio(serial=payload.serial)
+
+
 @app.post("/api/device/rotate")
 def rotate(payload: DeviceAction):
     if payload.landscape is None:

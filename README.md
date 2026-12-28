@@ -101,8 +101,13 @@ audio HAL wedges. The hub now runs playback-only (`hw.audioInput=no` +
 DirectSound → SDL, only values the installed emulator actually offers — the
 old `-audio-out` flags are deprecated and ignored), applies the guest tweaks
 automatically at every boot (even when you tap app icons directly), and
-restarts the guest audioserver to clear a wedged HAL. If sound is still
-broken, press **🔊 Diagnose speaker** and check Windows sound settings:
+restarts the guest audioserver to clear a wedged HAL. If the host stream
+still dies mid-playback (guest log shows ranchu `pcmWrite … I/O error`
+while `dumpsys audio` routing looks perfect), the fault is host-side: try
+the backend ladder (**DirectSound**, then **SDL** — each needs Stop →
+Start), press **🔊 Reset speaker** to restart the guest audioserver
+mid-session and replay, and use **🔊 Diagnose speaker** (now includes the
+emulator host-log audio errors). Also check Windows sound settings:
 output device at 48 000 Hz, "enhancements"/exclusive-mode control off.
 
 ### Browser streamer (ws-scrcpy-plus)

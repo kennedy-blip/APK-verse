@@ -19,6 +19,11 @@ import zipfile
 from pathlib import Path
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+# Above-normal priority for the emulator process: on a dual-core host its
+# QEMU audio/render threads must not lose every scheduling round to the
+# browser and other apps (a starved audio thread shows up in the guest as
+# endless pcmWrite I/O errors and silence).
+_ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
 
 
 def _sdk_candidates() -> list[Path]:
@@ -278,9 +283,41 @@ def diagnose_audio(serial=None) -> dict:
     parts.extend(keep[:160] if keep else ["(no audio dump lines captured)"])
     res = _adb("shell", "dumpsys", "media.audio_flinger", serial=serial, timeout=30)
     text = res.get("stdout") or ""
-    parts.append("--- media.audio_flinger (head) ---")
-    parts.extend(text.splitlines()[:60] or ["(empty)"])
+    fkeys = ("output thread", "fastmixer", "standby", "samplerate",
+             "channel count", "channel mask", "format:", "output devices",
+             "active tracks", "frames written", "hal version", "error")
+    fkeep = [ln.rstrip() for ln in text.splitlines()
+             if any(k in ln.lower() for k in fkeys)]
+    parts.append(f"--- media.audio_flinger ({len(fkeep)} relevant lines) ---")
+    parts.extend(fkeep[:120] if fkeep else ["(no output-thread lines captured)"])
+    # Host side: QEMU backend init/stream failures land in emulator.log,
+    # not in guest dumpsys — decisive when the HAL reports pcmWrite I/O
+    # errors (guest routing can be perfect while the host stream is dead).
+    log_text = _log_tail(_emulator_log_path(), 500)
+    ekeys = ("audio", "wasapi", "directsound", "dsound", "sdl",
+             "virtio-snd", "qemu_audio", "failed to open")
+    ekeep = [ln.rstrip() for ln in log_text.splitlines()
+             if any(k in ln.lower() for k in ekeys)]
+    parts.append(f"--- emulator.log audio lines ({len(ekeep)} of last 500) ---")
+    parts.extend(ekeep[-40:] if ekeep else
+                 ["(none — host backend reported no audio errors)"])
     return {"ok": True, "serial": serial, "text": "\n".join(parts)}
+
+
+def reset_audio(serial=None) -> dict:
+    """Restart the guest audioserver now (mid-session speaker reset).
+
+    Use when video plays but sound has died: the fresh audio server
+    reopens the HAL output stream against the host backend. The playing
+    app usually just needs a replay (press play again)."""
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected"}
+    ok = _restart_audioserver(serial)
+    return {"ok": ok, "serial": serial, "audioserver_restarted": ok,
+            "detail": ("audioserver restarted — press play again in the app"
+                       if ok else "could not restart audioserver (needs "
+                                  "emulator root; run Diagnose speaker)")}
 
 
 def wait_for_boot_completed(serial, timeout=120, show_soft_keyboard: bool = True,
@@ -754,7 +791,7 @@ def start_emulator(avd_name: str, gpu_mode="auto", cores=2,
     try:
         kwargs = {"env": env}
         if platform.system() == "Windows":
-            kwargs["creationflags"] = _CREATE_NO_WINDOW
+            kwargs["creationflags"] = _CREATE_NO_WINDOW | _ABOVE_NORMAL_PRIORITY_CLASS
         else:
             kwargs["start_new_session"] = True
         proc = subprocess.Popen(cmd, stdout=out_target, stderr=subprocess.STDOUT, **kwargs)
