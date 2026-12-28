@@ -90,6 +90,7 @@ function applySettingsToForm() {
   if (s.soft_keyboard !== undefined) $("#softKeyboard").checked = !(s.soft_keyboard === false || s.soft_keyboard === "false");
   if (s.display_preset) $("#displayPreset").value = s.display_preset;
   if (s.audio_backend) $("#audioBackend").value = s.audio_backend;
+  if (s.audio_watchdog !== undefined) $("#audioWatchdog").checked = !(s.audio_watchdog === false || s.audio_watchdog === "false");
   if (s.stream_url) $("#streamUrl").value = s.stream_url;
 }
 
@@ -449,6 +450,7 @@ async function startEmulator() {
         emulator_fullscreen: $("#emuFullscreen").checked,
         audio_backend: $("#audioBackend").value,
         display_preset: $("#displayPreset").value,
+        audio_watchdog: $("#audioWatchdog").checked,
       }),
     });
     const res = r.result;
@@ -519,6 +521,7 @@ async function saveSettingsFromForm() {
         soft_keyboard: $("#softKeyboard").checked,
         audio_backend: $("#audioBackend").value,
         display_preset: $("#displayPreset").value,
+        audio_watchdog: $("#audioWatchdog").checked,
         stream_url: $("#streamUrl").value.trim(),
       }),
     });

@@ -294,6 +294,44 @@ class TestEmulatorCommand(unittest.TestCase):
         with patch.object(devices, "resolve_serial", return_value=None):
             self.assertFalse(devices.reset_audio(None)["ok"])
 
+    def test_reset_audio_falls_back_without_root(self):
+        # PlayStore images refuse `adb root`: pause/standby/play must work.
+        calls = []
+
+        def fake_dispatch(serial, action):
+            calls.append(action)
+            return True
+
+        with patch.object(devices, "_restart_audioserver", return_value=False), \
+                patch.object(devices, "_media_dispatch", side_effect=fake_dispatch), \
+                patch.object(devices.time, "sleep", lambda *a: None), \
+                patch.object(devices, "resolve_serial", return_value="emulator-5554"):
+            res = devices.reset_audio("emulator-5554")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["method"], "media pause/resume")
+        self.assertEqual(calls, ["pause", "play"])
+
+    def test_pcm_write_failure_counter(self):
+        text = "\n".join(
+            ["12-28 15:56:35.426  7073  7593 W android.hardware.audio@7.1-impl.ranchu: "
+             "pcmWrite:259 pcm_writei failed with 'cannot read/write stream data: "
+             "I/O error' (-1)"] * 9 + ["some other log line"])
+        self.assertEqual(devices._count_pcm_write_failures(text), 9)
+        self.assertEqual(devices._count_pcm_write_failures(""), 0)
+        self.assertEqual(devices._count_pcm_write_failures("clean log\n"), 0)
+
+    def test_focus_package_parsing(self):
+        dump = ("Audio Focus stack entries (last is top of stack):\n"
+                "  source:android.os.BinderProxy@6410f4a -- pack: org.schabi.newpipe "
+                "-- client: android.media.AudioManager@ec5f33e\n")
+
+        def fake(*args, serial=None, timeout=30):
+            return {"ok": True, "stdout": dump, "stderr": ""}
+
+        with patch.object(devices, "_adb", side_effect=fake):
+            self.assertEqual(devices._focus_package("emulator-5554"),
+                             "org.schabi.newpipe")
+
     def test_guest_tweaks_apply_display_override(self):
         calls = []
 
@@ -362,6 +400,7 @@ class TestApi(unittest.TestCase):
         sysinfo = c.get("/api/system").json()
         self.assertIn("tools", sysinfo)
         self.assertIn("virtualization", sysinfo)
+        self.assertEqual(sysinfo["settings"].get("audio_watchdog"), "true")
         self.assertEqual(c.get("/").status_code, 200)
 
     def test_upload_install_launch_flow_without_device(self):

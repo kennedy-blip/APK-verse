@@ -301,23 +301,144 @@ def diagnose_audio(serial=None) -> dict:
     parts.append(f"--- emulator.log audio lines ({len(ekeep)} of last 500) ---")
     parts.extend(ekeep[-40:] if ekeep else
                  ["(none — host backend reported no audio errors)"])
+    if _last_audio_repair:
+        when = time.strftime("%H:%M:%S",
+                             time.localtime(_last_audio_repair.get("time", 0)))
+        parts.append(f"--- last auto speaker repair: {when} via "
+                     f"{_last_audio_repair.get('method')} ---")
     return {"ok": True, "serial": serial, "text": "\n".join(parts)}
 
 
-def reset_audio(serial=None) -> dict:
-    """Restart the guest audioserver now (mid-session speaker reset).
+def _media_dispatch(serial, action: str) -> bool:
+    """Send a media-session command (pause/play/...) without root."""
+    try:
+        res = _adb("shell", "cmd", "media_session", "dispatch", action,
+                   serial=serial, timeout=15)
+        return bool(res.get("ok"))
+    except Exception:
+        return False
 
-    Use when video plays but sound has died: the fresh audio server
-    reopens the HAL output stream against the host backend. The playing
-    app usually just needs a replay (press play again)."""
+
+def _focus_package(serial) -> str | None:
+    """Package currently holding audio focus (top of the focus stack)."""
+    try:
+        res = _adb("shell", "dumpsys", "audio", serial=serial, timeout=30)
+        text = res.get("stdout") or ""
+    except Exception:
+        return None
+    m = re.search(r"-- pack:\s*([A-Za-z0-9_.]+)", text)
+    return m.group(1) if m else None
+
+
+def _count_pcm_write_failures(text: str) -> int:
+    return sum(1 for ln in (text or "").splitlines() if "pcm_writei failed" in ln)
+
+
+def _repair_silent_stream(serial) -> str:
+    """Recover a wedged virtio-snd playback stream (root-free).
+
+    Research (MobileBoost kernel analysis; NapReceiver CI measurements):
+    the API 35 image's Linux 6.6 virtio-snd driver permanently kills the
+    playback stream when all 4 buffers complete between guest position
+    checks (a ~32 ms 'full lap' during any host/guest stall) — the HAL
+    then logs pcm_writei I/O errors ~10x/s until the stream is CLOSED.
+    AudioFlinger closes it on standby, so pause -> standby -> play
+    reopens a fresh stream. Falls back to force-stop + relaunch of the
+    focus-holding app (adb shell may force-stop without root)."""
+    if _media_dispatch(serial, "pause"):
+        time.sleep(3)  # let the output thread standby and close the stream
+        _media_dispatch(serial, "play")
+        return "media pause/resume"
+    pkg = _focus_package(serial)
+    if pkg:
+        _adb("shell", "am", "force-stop", pkg, serial=serial, timeout=15)
+        _adb("shell", "monkey", "-p", pkg, "-c",
+             "android.intent.category.LAUNCHER", "1", serial=serial, timeout=20)
+        return f"force-stop+relaunch {pkg}"
+    return "none available"
+
+
+def _log_note(msg: str):
+    try:
+        path = _emulator_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8", errors="ignore") as fh:
+            fh.write(f"[apkverse] {msg}\n")
+    except Exception:
+        pass
+
+
+_watchdog_stop = threading.Event()
+_watchdog_thread: threading.Thread | None = None
+_last_audio_repair: dict = {}
+
+
+def _audio_watchdog_loop():
+    """Detect the virtio-snd EIO burst in logcat and auto-repair the
+    wedged playback stream (see `_repair_silent_stream`). A healthy
+    stream close logs 1-3 such lines; a dead stream logs ~10/s, so a
+    tail count >= 8 within the last 200 lines means sustained death."""
+    last_repair = 0.0
+    while not _watchdog_stop.is_set():
+        _watchdog_stop.wait(3)
+        if _watchdog_stop.is_set():
+            break
+        try:
+            serial = resolve_serial(None)
+            if not serial:
+                continue
+            res = _adb("shell", "logcat", "-d", "-t", "200",
+                       serial=serial, timeout=20)
+            count = _count_pcm_write_failures(res.get("stdout") or "")
+            now = time.time()
+            if count >= 8 and now - last_repair > 25:
+                method = _repair_silent_stream(serial)
+                last_repair = now
+                _last_audio_repair.update({"time": now, "method": method,
+                                            "serial": serial})
+                _log_note(f"audio watchdog: pcmWrite EIO burst ({count} in "
+                          f"log tail) -> repair via {method}")
+        except Exception:
+            continue
+
+
+def _start_audio_watchdog():
+    global _watchdog_thread
+    if _watchdog_thread is not None and _watchdog_thread.is_alive():
+        return
+    _watchdog_stop.clear()
+    _watchdog_thread = threading.Thread(target=_audio_watchdog_loop,
+                                        daemon=True, name="apkverse-audio-watchdog")
+    _watchdog_thread.start()
+
+
+def _stop_audio_watchdog():
+    _watchdog_stop.set()
+
+
+def reset_audio(serial=None) -> dict:
+    """Reset the guest speaker stream now (mid-session, root-free first).
+
+    Ladder: audioserver restart (rooted images) -> media pause/standby/
+    play -> force-stop+relaunch of the focus app. See
+    `_repair_silent_stream` for why the stream wedges."""
     serial = resolve_serial(serial)
     if not serial:
         return {"ok": False, "error": "no device connected"}
-    ok = _restart_audioserver(serial)
-    return {"ok": ok, "serial": serial, "audioserver_restarted": ok,
-            "detail": ("audioserver restarted — press play again in the app"
-                       if ok else "could not restart audioserver (needs "
-                                  "emulator root; run Diagnose speaker)")}
+    if _restart_audioserver(serial):
+        return {"ok": True, "serial": serial, "method": "audioserver-restart",
+                "audioserver_restarted": True,
+                "detail": "speaker service restarted — press play again in the app"}
+    method = _repair_silent_stream(serial)
+    if method != "none available":
+        return {"ok": True, "serial": serial, "method": method,
+                "audioserver_restarted": False,
+                "detail": ("speaker stream reset — press play again if "
+                           "playback did not resume")}
+    return {"ok": False, "serial": serial, "method": method,
+            "audioserver_restarted": False,
+            "detail": "could not reset the speaker stream (media dispatch "
+                      "unavailable and no focus app found)"}
 
 
 def wait_for_boot_completed(serial, timeout=120, show_soft_keyboard: bool = True,
@@ -756,7 +877,8 @@ def start_emulator(avd_name: str, gpu_mode="auto", cores=2,
                    memory_mb=MIN_EMULATOR_MEMORY_MB,
                    snapshot=None, headless=True, cold_boot=False,
                    fullscreen: bool = False, audio_backend: str = "auto",
-                   display_preset: str = "720p", soft_keyboard: bool = True) -> dict:
+                   display_preset: str = "720p", soft_keyboard: bool = True,
+                   audio_watchdog: bool = True) -> dict:
     global _emulator_log_handle
     if "emulator" in _processes and _processes["emulator"].poll() is None:
         return {"ok": True, "already_running": True, "pid": _processes["emulator"].pid,
@@ -833,12 +955,15 @@ def start_emulator(avd_name: str, gpu_mode="auto", cores=2,
             pass
     threading.Thread(target=_boot_watch, daemon=True,
                      name="apkverse-boot-watch").start()
+    if audio_watchdog:
+        _start_audio_watchdog()
     return {"ok": True, "already_running": False, "pid": proc.pid, "command": cmd,
             "log": str(log_path), "maximized": maximized, "hardware_links": linked,
             "display_profile": display_set, "audio_env": audio_env}
 
 
 def stop_emulator() -> dict:
+    _stop_audio_watchdog()
     proc = _processes.get("emulator")
     stopped = False
     adb = adb_path()

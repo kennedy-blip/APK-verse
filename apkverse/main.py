@@ -49,6 +49,7 @@ DEFAULT_SETTINGS = {
     "emulator_fullscreen": "true",
     "soft_keyboard": "true",
     "audio_backend": "auto",
+    "audio_watchdog": "true",
     "display_preset": "720p",
     "headless": "false",
 }
@@ -100,6 +101,13 @@ def _audio_backend(payload=None) -> str:
     return str(settings().get("audio_backend") or "auto")
 
 
+def _audio_watchdog(payload=None) -> bool:
+    """Auto-repair for wedged virtio-snd playback streams (on by default)."""
+    if payload is not None and getattr(payload, "audio_watchdog", None) is not None:
+        return bool(payload.audio_watchdog)
+    return settings().get("audio_watchdog") != "false"
+
+
 def _safe_int(value, fallback):
     try:
         return int(value)
@@ -141,6 +149,7 @@ class DeviceAction(BaseModel):
     max_size: int | None = None
     soft_keyboard: bool | None = None
     display_preset: str | None = None
+    audio_watchdog: bool | None = None
 
 
 class EmulatorStart(BaseModel):
@@ -153,6 +162,7 @@ class EmulatorStart(BaseModel):
     audio_backend: str | None = None
     display_preset: str | None = None
     soft_keyboard: bool | None = None
+    audio_watchdog: bool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -396,6 +406,7 @@ def emulator_start(payload: EmulatorStart | None = None):
         audio_backend=_audio_backend(payload),
         display_preset=_display_preset(payload),
         soft_keyboard=_soft_keyboard(payload),
+        audio_watchdog=_audio_watchdog(payload),
     )
     return {"result": result, "devices": devices.list_devices()}
 

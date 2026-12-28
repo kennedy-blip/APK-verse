@@ -93,22 +93,27 @@ rewrites the AVD's `hw.lcd.*` profile at start and applies a matching
 `wm size`/`wm density` override in the guest — after a restart the primary
 display matches the secondary one. Pick 540p if rendering feels heavy.
 
-**Media audio stutters then goes silent (notifications fine)?** Sustained
-playback dies when the emulator also opens the microphone path or the guest
-audio HAL wedges. The hub now runs playback-only (`hw.audioInput=no` +
-`QEMU_AUDIO_IN_DRV=none`), forces the speaker backend through the documented
-`QEMU_AUDIO_OUT_DRV` env var (**Speaker backend**: Auto = WASAPI →
-DirectSound → SDL, only values the installed emulator actually offers — the
-old `-audio-out` flags are deprecated and ignored), applies the guest tweaks
-automatically at every boot (even when you tap app icons directly), and
-restarts the guest audioserver to clear a wedged HAL. If the host stream
-still dies mid-playback (guest log shows ranchu `pcmWrite … I/O error`
-while `dumpsys audio` routing looks perfect), the fault is host-side: try
-the backend ladder (**DirectSound**, then **SDL** — each needs Stop →
-Start), press **🔊 Reset speaker** to restart the guest audioserver
-mid-session and replay, and use **🔊 Diagnose speaker** (now includes the
-emulator host-log audio errors). Also check Windows sound settings:
-output device at 48 000 Hz, "enhancements"/exclusive-mode control off.
+**Media audio plays a few seconds, then silence while video continues?**
+This is a known Android emulator bug, not a settings problem. The API 35
+image's Linux 6.6 virtio-snd driver permanently wedges its playback stream
+when all 4 audio buffers complete between two guest position checks (any
+>~32 ms host/guest stall does it — routine on a loaded dual-core host);
+the ranchu HAL then logs `pcm_writei failed … I/O error` ~10×/s and
+AudioFlinger never recovers until the stream is *closed* (standby).
+Notifications survive because their short streams reopen constantly.
+Guest routing (focus/volume/output device) stays perfect throughout.
+The hub's permanent mitigation: playback-only host audio
+(`hw.audioInput=no` + `QEMU_AUDIO_IN_DRV=none`, probed `QEMU_AUDIO_OUT_DRV`
+— the old `-audio-out` flags are deprecated/ignored), boot auto-tweaks,
+and a **speaker watchdog** (Settings: *Auto-repair silent video*) that
+detects the EIO burst in logcat and repairs the stream in place — media
+pause → standby → play, escalating to force-stop/relaunch of the playing
+app. **🔊 Reset speaker** does the same on demand (root-free; PlayStore
+images refuse `adb root`). **🔊 Diagnose speaker** shows routing,
+host-log audio errors, and the last auto-repair. To trigger it less:
+540p display on heavy sessions, close other big apps while streaming,
+try GPU `swiftshader_indirect` if host-GPU decode coincides with deaths.
+Windows side: output device 48 000 Hz, enhancements/exclusive-mode off.
 
 ### Browser streamer (ws-scrcpy-plus)
 
