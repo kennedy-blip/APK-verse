@@ -103,6 +103,7 @@
       <button class="tbtn" id="applyTweaksBtn" type="button" title="Show on-screen keyboard + fix media volume">⌨ Sound/keyboard fix</button>
       <button class="tbtn" id="diagnoseAudioBtn" type="button" title="Print guest audio routing (stream volumes, output device, offload) to the log below">🔊 Diagnose speaker</button>
       <button class="tbtn" id="resetAudioBtn" type="button" title="Restart the guest speaker service (use when video plays but sound died)">🔊 Reset speaker</button>
+      <button class="tbtn" id="leanGuestBtn" type="button" title="Disable preinstalled background apps (YouTube, Google app, Device Intelligence...) + location off. Frees guest CPU so audio/UI stop starving. Click again to restore.">🧹 Lean guest: off</button>
     </div>
 
     <div class="official-tiles">
@@ -140,7 +141,7 @@
       </label>
       <div class="row">
         <label class="fld">Cores <input id="emuCores" type="number" min="1" max="8" value="2" /></label>
-        <label class="fld">RAM MB (4096 recommended on 8 GB PCs) <input id="emuMemory" type="number" min="4096" max="6144" step="512" value="4096" /></label>
+        <label class="fld">RAM MB (4096 recommended on 8 GB PCs) <input id="emuMemory" type="number" min="3072" max="6144" step="512" value="4096" /></label>
       </div>
       <label class="fld"><input id="coldBoot" type="checkbox" checked /> Cold boot — skip snapshots (prevents recurring “System UI isn't responding” loops; slower boots)</label>
       <label class="fld"><input id="emuFullscreen" type="checkbox" checked /> Maximize emulator window on start (larger default display)</label>

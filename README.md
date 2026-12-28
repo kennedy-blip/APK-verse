@@ -82,7 +82,7 @@ corrupt quick-boot snapshot (stop the emulator, delete
 
 Recurring **“System UI isn't responding”** popups in every app are the guest
 starving or restoring a corrupt quick-boot snapshot. The hub now prevents both
-by default: guest RAM is clamped to 4096–6144 MB and boots are cold
+by default: guest RAM is clamped to 3072–6144 MB (default 4096) and boots are cold
 (`-no-snapshot-load -no-snapshot-save`). To repair an already-wedged AVD:
 **■ Stop emulator → 🧹 Clear snapshots** in the hub (apps/data are kept), then
 start again. You can re-enable snapshot boots by unchecking *Cold boot*.
@@ -94,26 +94,37 @@ rewrites the AVD's `hw.lcd.*` profile at start and applies a matching
 display matches the secondary one. Pick 540p if rendering feels heavy.
 
 **Media audio plays a few seconds, then silence while video continues?**
-This is a known Android emulator bug, not a settings problem. The API 35
-image's Linux 6.6 virtio-snd driver permanently wedges its playback stream
-when all 4 audio buffers complete between two guest position checks (any
->~32 ms host/guest stall does it — routine on a loaded dual-core host);
-the ranchu HAL then logs `pcm_writei failed … I/O error` ~10×/s and
-AudioFlinger never recovers until the stream is *closed* (standby).
-Notifications survive because their short streams reopen constantly.
-Guest routing (focus/volume/output device) stays perfect throughout.
-The hub's permanent mitigation: playback-only host audio
-(`hw.audioInput=no` + `QEMU_AUDIO_IN_DRV=none`, probed `QEMU_AUDIO_OUT_DRV`
-— the old `-audio-out` flags are deprecated/ignored), boot auto-tweaks,
-and a **speaker watchdog** (Settings: *Auto-repair silent video*) that
-detects the EIO burst in logcat and repairs the stream in place — media
-pause → standby → play, escalating to force-stop/relaunch of the playing
-app. **🔊 Reset speaker** does the same on demand (root-free; PlayStore
-images refuse `adb root`). **🔊 Diagnose speaker** shows routing,
-host-log audio errors, and the last auto-repair. To trigger it less:
-540p display on heavy sessions, close other big apps while streaming,
-try GPU `swiftshader_indirect` if host-GPU decode coincides with deaths.
-Windows side: output device 48 000 Hz, enhancements/exclusive-mode off.
+This is a known emulator bug, not a settings problem — and it travels
+with the "not responding" popups: both come from a starved guest. The
+API 35/36 image's Linux 6.6 virtio-snd driver permanently wedges its
+playback stream when all 4 audio buffers complete between two guest
+position checks (any >~32 ms stall — constant on a loaded dual-core
+host); the HAL then logs `pcm_writei failed … I/O error` ~10×/s until
+the stream is *closed*. Notifications survive (short streams reopen
+constantly); guest routing stays perfect throughout.
+
+Balanced profile (no feature starves another):
+- **Permanent fix — API 37.2 image:** its Linux 6.12 kernel lacks the
+  bug (zero driver errors in independent CI testing). `setup.ps1` now
+  also installs `android-37.2` and creates a second AVD `apkverse17`
+  (Pixel 8 profile). Switch by setting the hub AVD name to `apkverse17`
+  and reinstalling APKs from the library (fresh phone data). API 37
+  requires ≥ 4096 MB guest RAM (enforced by the emulator).
+- **On API 35:** playback-only host audio (`hw.audioInput=no` +
+  `QEMU_AUDIO_IN_DRV=none`, probed `QEMU_AUDIO_OUT_DRV`), boot
+  auto-tweaks, and a **speaker watchdog** (*Auto-repair silent video*)
+  that detects the EIO burst and repairs in place: media pause →
+  standby → play, escalating to force-stop/relaunch if it persists.
+  **🧹 Lean guest** (toggle) reversibly disables YouTube/Google-app/
+  Device Intelligence etc. and turns location off — freeing the guest
+  CPU is what stops both the wedge and the ANR popups. **🔊 Reset
+  speaker** = same repair on demand (root-free). **🔊 Diagnose
+  speaker** shows routing, CPU top, host-log errors, last auto-repair.
+- RAM 3072–6144 (default 4096) so the 8 GB host isn't starved either;
+  display 540p on heavy sessions; try GPU `swiftshader_indirect` if
+  deaths cluster at track starts (host H.264 decode contention);
+  Cores 3 is worth an experiment on this 2-core/4-thread host.
+  Windows: output device 48 000 Hz, enhancements/exclusive-mode off.
 
 ### Browser streamer (ws-scrcpy-plus)
 
@@ -156,7 +167,7 @@ No streamer handy? **scrcpy window** button opens the desktop scrcpy viewer inst
 
 Settings persist in `data/apkverse.db` (right panel + `POST /api/settings`):
 stream URL, AVD name (default `apkverse`), GPU mode (`auto`/`host`/`swiftshader_indirect`),
-emulator cores/memory (4096–6144 MB band), headless on/off, display preset (`720p`/`1080p`/`540p`),
+emulator cores/memory (3072–6144 MB band, default 4096), headless on/off, display preset (`720p`/`1080p`/`540p`), speaker watchdog on/off, lean guest on/off,
 speaker backend (`auto`/`wasapi`/`directsound`/`sdl`), soft-keyboard on/off.
 
 Environment overrides: `APKVERSE_DATA` (data dir), `APKVERSE_ADB`, `APKVERSE_EMULATOR`,

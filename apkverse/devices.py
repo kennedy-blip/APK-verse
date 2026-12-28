@@ -186,8 +186,55 @@ def _restart_audioserver(serial) -> bool:
         return False
 
 
+# Preinstalled apps that burn guest CPU in the background (GMS neighbours,
+# Google app, Device Intelligence, unused media apps). Lean guest mode
+# disable-user's them reversibly: starved guest threads are what wedge
+# the virtio-snd audio stream and trip "not responding" dialogs, so
+# freeing CPU protects audio/UI instead of trading one for the other.
+LEAN_GUEST_PACKAGES = [
+    "com.google.android.youtube",
+    "com.google.android.videos",
+    "com.google.android.apps.books",
+    "com.google.android.apps.tachyon",
+    "com.google.android.apps.podcasts",
+    "com.google.android.googlequicksearchbox",
+    "com.google.android.as",
+]
+
+
+def set_lean_guest(serial=None, enable: bool = True) -> dict:
+    """Disable (or re-enable) background-heavy preinstalled apps and
+    toggle location services. Reversible; never touches Play Store,
+    Play services, Chrome/WebView, or user-installed apps."""
+    serial = resolve_serial(serial)
+    if not serial:
+        return {"ok": False, "error": "no device connected",
+                "lean_guest": bool(enable)}
+    results: dict[str, bool] = {}
+    for pkg in LEAN_GUEST_PACKAGES:
+        args = ["shell", "pm", "disable-user" if enable else "enable"]
+        if enable:
+            args += ["--user", "0"]
+        args.append(pkg)
+        try:
+            res = _adb(*args, serial=serial, timeout=20)
+            results[pkg] = bool(res.get("ok"))
+        except Exception:
+            results[pkg] = False
+    try:
+        loc = _adb("shell", "settings", "put", "secure", "location_mode",
+                   "0" if enable else "3", serial=serial, timeout=15)
+        loc_ok = bool(loc.get("ok"))
+    except Exception:
+        loc_ok = False
+    return {"ok": all(results.values()) and loc_ok, "serial": serial,
+            "lean_guest": bool(enable), "packages": results,
+            "location_mode_ok": loc_ok}
+
+
 def apply_guest_tweaks(serial=None, show_soft_keyboard: bool = True,
-                       display_preset: str = "720p") -> dict:
+                       display_preset: str = "720p",
+                       lean_guest: bool = False) -> dict:
     """Apply persistent in-guest fixes after boot (idempotent).
 
     - show_ime_with_hard_keyboard: Android hides the on-screen keyboard
@@ -206,6 +253,9 @@ def apply_guest_tweaks(serial=None, show_soft_keyboard: bool = True,
       stalls while a heavy app runs).
     - audioserver restart (best effort, needs root): clears a wedged
       goldfish audio HAL behind "media stutters, then silence".
+    - lean guest (optional): disable background-heavy preinstalled apps
+      and turn location off, freeing guest CPU so audio/UI threads are
+      not starved (starvation is the wedge/ANR trigger).
     """
     serial = resolve_serial(serial)
     if not serial:
@@ -252,6 +302,12 @@ def apply_guest_tweaks(serial=None, show_soft_keyboard: bool = True,
         media_ok = bool(set_res["ok"]) or (media_level or 0) > 0
 
     audio_restarted = _restart_audioserver(serial)
+    lean_result = None
+    if lean_guest:
+        try:
+            lean_result = set_lean_guest(serial, enable=True)
+        except Exception:
+            lean_result = None
     ime_res = _adb("shell", "settings", "get", "secure",
                    "show_ime_with_hard_keyboard", serial=serial, timeout=15)
     default_res = _adb("shell", "settings", "get", "secure",
@@ -259,6 +315,7 @@ def apply_guest_tweaks(serial=None, show_soft_keyboard: bool = True,
     return {"ok": ok and media_ok, "serial": serial, "results": results,
             "soft_keyboard": bool(show_soft_keyboard), "media_level": media_level,
             "audioserver_restarted": audio_restarted,
+            "lean_guest": lean_result,
             "display_preset": (display_preset or "720p").strip().lower(),
             "display_width": _dw, "display_height": _dh,
             "show_ime_with_hard_keyboard": (ime_res.get("stdout") or "").strip(),
@@ -301,6 +358,12 @@ def diagnose_audio(serial=None) -> dict:
     parts.append(f"--- emulator.log audio lines ({len(ekeep)} of last 500) ---")
     parts.extend(ekeep[-40:] if ekeep else
                  ["(none — host backend reported no audio errors)"])
+    try:
+        res = _adb("shell", "dumpsys", "cpuinfo", serial=serial, timeout=20)
+        parts.append("--- cpuinfo (top, %CPU) ---")
+        parts.extend((res.get("stdout") or "").splitlines()[:18] or ["(empty)"])
+    except Exception:
+        parts.append("--- cpuinfo (unavailable) ---")
     if _last_audio_repair:
         when = time.strftime("%H:%M:%S",
                              time.localtime(_last_audio_repair.get("time", 0)))
@@ -334,19 +397,21 @@ def _count_pcm_write_failures(text: str) -> int:
     return sum(1 for ln in (text or "").splitlines() if "pcm_writei failed" in ln)
 
 
-def _repair_silent_stream(serial) -> str:
+def _repair_silent_stream(serial, attempt: int = 0) -> str:
     """Recover a wedged virtio-snd playback stream (root-free).
 
     Research (MobileBoost kernel analysis; NapReceiver CI measurements):
-    the API 35 image's Linux 6.6 virtio-snd driver permanently kills the
-    playback stream when all 4 buffers complete between guest position
-    checks (a ~32 ms 'full lap' during any host/guest stall) — the HAL
-    then logs pcm_writei I/O errors ~10x/s until the stream is CLOSED.
-    AudioFlinger closes it on standby, so pause -> standby -> play
-    reopens a fresh stream. Falls back to force-stop + relaunch of the
-    focus-holding app (adb shell may force-stop without root)."""
-    if _media_dispatch(serial, "pause"):
-        time.sleep(3)  # let the output thread standby and close the stream
+    the API 35/36 image's Linux 6.6 virtio-snd driver permanently kills
+    the playback stream when all 4 buffers complete between guest
+    position checks (a ~32 ms 'full lap' during any host/guest stall) —
+    the HAL then logs pcm_writei I/O errors ~10x/s until the stream is
+    CLOSED. AudioFlinger closes it on standby, so pause -> standby ->
+    play reopens a fresh stream (attempt 0, gentle). If the wedge
+    persists (starved guest re-misses laps instantly), escalate to
+    force-stop + relaunch of the focus app (attempt >= 1, strong;
+    adb shell may force-stop without root)."""
+    if attempt == 0 and _media_dispatch(serial, "pause"):
+        time.sleep(4)  # let the output thread standby and close the stream
         _media_dispatch(serial, "play")
         return "media pause/resume"
     pkg = _focus_package(serial)
@@ -355,6 +420,10 @@ def _repair_silent_stream(serial) -> str:
         _adb("shell", "monkey", "-p", pkg, "-c",
              "android.intent.category.LAUNCHER", "1", serial=serial, timeout=20)
         return f"force-stop+relaunch {pkg}"
+    if _media_dispatch(serial, "pause"):
+        time.sleep(4)
+        _media_dispatch(serial, "play")
+        return "media pause/resume"
     return "none available"
 
 
@@ -379,6 +448,7 @@ def _audio_watchdog_loop():
     stream close logs 1-3 such lines; a dead stream logs ~10/s, so a
     tail count >= 8 within the last 200 lines means sustained death."""
     last_repair = 0.0
+    attempts = 0  # per-episode escalation: 0 gentle, then strong repairs
     while not _watchdog_stop.is_set():
         _watchdog_stop.wait(3)
         if _watchdog_stop.is_set():
@@ -386,18 +456,24 @@ def _audio_watchdog_loop():
         try:
             serial = resolve_serial(None)
             if not serial:
+                attempts = 0
                 continue
             res = _adb("shell", "logcat", "-d", "-t", "200",
                        serial=serial, timeout=20)
             count = _count_pcm_write_failures(res.get("stdout") or "")
             now = time.time()
-            if count >= 8 and now - last_repair > 25:
-                method = _repair_silent_stream(serial)
-                last_repair = now
-                _last_audio_repair.update({"time": now, "method": method,
-                                            "serial": serial})
-                _log_note(f"audio watchdog: pcmWrite EIO burst ({count} in "
-                          f"log tail) -> repair via {method}")
+            if count < 8:
+                attempts = 0  # episode over: stream healthy again
+                continue
+            if now - last_repair <= 25:
+                continue
+            method = _repair_silent_stream(serial, attempts)
+            last_repair = now
+            _last_audio_repair.update({"time": now, "method": method,
+                                        "serial": serial})
+            _log_note(f"audio watchdog: pcmWrite EIO burst ({count} in "
+                      f"log tail) -> repair via {method} (attempt {attempts})")
+            attempts = attempts + 1 if attempts < 2 else 0
         except Exception:
             continue
 
@@ -442,7 +518,8 @@ def reset_audio(serial=None) -> dict:
 
 
 def wait_for_boot_completed(serial, timeout=120, show_soft_keyboard: bool = True,
-                            display_preset: str = "720p") -> bool:
+                            display_preset: str = "720p",
+                            lean_guest: bool = False) -> bool:
     """Poll until Android reports boot completed. adb shows the device long
     before the OS is ready; during boot shell commands fail with
     "device offline" (adbd restarts several times)."""
@@ -453,7 +530,8 @@ def wait_for_boot_completed(serial, timeout=120, show_soft_keyboard: bool = True
         if (res.get("stdout") or "").strip() == "1":
             try:
                 apply_guest_tweaks(serial, show_soft_keyboard=show_soft_keyboard,
-                                   display_preset=display_preset)
+                                   display_preset=display_preset,
+                                   lean_guest=lean_guest)
             except Exception:
                 pass
             return True
@@ -479,12 +557,13 @@ def list_installed(serial=None) -> dict:
 
 
 def install_apk(stored_path: Path, serial=None, show_soft_keyboard: bool = True,
-                display_preset: str = "720p") -> dict:
+                display_preset: str = "720p", lean_guest: bool = False) -> dict:
     serial = resolve_serial(serial)
     if not serial:
         return {"ok": False, "error": "no device connected", "detail": ""}
     if not wait_for_boot_completed(serial, show_soft_keyboard=show_soft_keyboard,
-                                   display_preset=display_preset):
+                                   display_preset=display_preset,
+                                   lean_guest=lean_guest):
         return {"ok": False, "error": "device not ready (still booting/offline) after 120s",
                 "serial": serial, "detail": "wait for the Android home screen, then retry"}
     name = stored_path.name.lower()
@@ -569,12 +648,13 @@ def _resolve_launch_component(package: str, serial) -> str | None:
 
 
 def launch_package(package: str, serial=None, show_soft_keyboard: bool = True,
-                   display_preset: str = "720p") -> dict:
+                   display_preset: str = "720p", lean_guest: bool = False) -> dict:
     serial = resolve_serial(serial)
     if not serial:
         return {"ok": False, "error": "no device connected"}
     if not wait_for_boot_completed(serial, show_soft_keyboard=show_soft_keyboard,
-                                   display_preset=display_preset):
+                                   display_preset=display_preset,
+                                   lean_guest=lean_guest):
         return {"ok": False, "error": "device not ready (still booting/offline) after 120s",
                 "serial": serial, "method": None, "component": None,
                 "detail": "wait for the Android home screen, then retry"}
@@ -689,7 +769,7 @@ def snapshot_save(name: str, serial=None) -> dict:
 _processes: dict = {}
 
 
-MIN_EMULATOR_MEMORY_MB = 4096
+MIN_EMULATOR_MEMORY_MB = 3072
 MAX_EMULATOR_MEMORY_MB = 6144
 
 # Guest display presets (width, height, density). 720p is the default:
@@ -708,12 +788,14 @@ def _display_preset_values(name: str | None) -> tuple[int, int, int]:
 
 
 def _clamp_memory_mb(memory_mb) -> int:
-    """Keep the Google Play image in its stable RAM band.
+    """Keep the Google Play image in its stable RAM band (default 4096 MB).
 
-    Below 4096 MB, Play services + System UI on this image repeatedly trip
-    low-memory kills and ANR dialogs ("System UI isn't responding") on an
-    8 GB host; the ceiling leaves the host room to breathe (higher values
-    make Windows itself page, which starves the guest vCPUs just as badly).
+    Below 3072 MB, Play services + System UI on this image repeatedly trip
+    low-memory kills and ANR dialogs ("System UI isn't responding"). The
+    ceiling leaves the 8 GB host room to breathe: too much guest RAM makes
+    Windows itself page, which starves the guest vCPUs (and its audio
+    threads) just as badly. Balance, not max-at-all-costs. (API 37+
+    images enforce a 4 GB minimum inside the emulator itself.)
     """
     try:
         value = int(memory_mb)
@@ -878,7 +960,8 @@ def start_emulator(avd_name: str, gpu_mode="auto", cores=2,
                    snapshot=None, headless=True, cold_boot=False,
                    fullscreen: bool = False, audio_backend: str = "auto",
                    display_preset: str = "720p", soft_keyboard: bool = True,
-                   audio_watchdog: bool = True) -> dict:
+                   audio_watchdog: bool = True,
+                   lean_guest: bool = False) -> dict:
     global _emulator_log_handle
     if "emulator" in _processes and _processes["emulator"].poll() is None:
         return {"ok": True, "already_running": True, "pid": _processes["emulator"].pid,
@@ -950,7 +1033,8 @@ def start_emulator(avd_name: str, gpu_mode="auto", cores=2,
         try:
             wait_for_boot_completed(None, timeout=240,
                                     show_soft_keyboard=soft_keyboard,
-                                    display_preset=display_preset)
+                                    display_preset=display_preset,
+                                    lean_guest=lean_guest)
         except Exception:
             pass
     threading.Thread(target=_boot_watch, daemon=True,

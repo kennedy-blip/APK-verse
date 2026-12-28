@@ -152,7 +152,7 @@ class TestEmulatorCommand(unittest.TestCase):
                 "apkverse", memory_mb=1024, cold_boot=True, headless=False)
         self.assertIn("-no-snapshot-load", cmd)
         self.assertIn("-no-snapshot-save", cmd)
-        self.assertEqual(cmd[cmd.index("-memory") + 1], "4096")
+        self.assertEqual(cmd[cmd.index("-memory") + 1], "3072")
 
     def test_named_snapshot_takes_precedence_over_cold_boot(self):
         with patch.object(devices, "emulator_path", return_value="emulator"):
@@ -271,6 +271,9 @@ class TestEmulatorCommand(unittest.TestCase):
 
     def test_diagnose_audio_filters_relevant_lines(self):
         def fake(*args, serial=None, timeout=30):
+            if "cpuinfo" in args:
+                return {"ok": True, "stdout": "10% 123/system_server: 5% user + 5% kernel\n",
+                        "stderr": ""}
             if "media.audio_flinger" in args:
                 return {"ok": True, "stdout": "Output thread 0xa\n sampleRate 48000\n",
                         "stderr": ""}
@@ -320,6 +323,43 @@ class TestEmulatorCommand(unittest.TestCase):
         self.assertEqual(devices._count_pcm_write_failures(""), 0)
         self.assertEqual(devices._count_pcm_write_failures("clean log\n"), 0)
 
+    def test_lean_guest_disable_and_restore(self):
+        calls = []
+
+        def fake(*args, serial=None, timeout=20):
+            calls.append(" ".join(args))
+            return {"ok": True, "stdout": "", "stderr": ""}
+
+        with patch.object(devices, "_adb", side_effect=fake), \
+                patch.object(devices, "resolve_serial", return_value="emulator-5554"):
+            on = devices.set_lean_guest("emulator-5554", enable=True)
+            off = devices.set_lean_guest("emulator-5554", enable=False)
+        self.assertTrue(on["ok"], on)
+        self.assertTrue(on["lean_guest"])
+        self.assertTrue(all(on["packages"].values()))
+        self.assertTrue(any("pm disable-user --user 0 com.google.android.youtube" in c
+                            for c in calls))
+        self.assertTrue(any("location_mode 0" in c for c in calls))
+        self.assertTrue(off["ok"], off)
+        self.assertFalse(off["lean_guest"])
+        self.assertTrue(any("pm enable com.google.android.youtube" in c for c in calls))
+        self.assertTrue(any("location_mode 3" in c for c in calls))
+
+    def test_repair_escalates_to_force_stop(self):
+        calls = []
+
+        def fake(*args, serial=None, timeout=20):
+            calls.append(" ".join(args))
+            return {"ok": True, "stdout": "", "stderr": ""}
+
+        with patch.object(devices, "_media_dispatch", return_value=False), \
+                patch.object(devices, "_focus_package",
+                             return_value="org.schabi.newpipe"), \
+                patch.object(devices, "_adb", side_effect=fake):
+            method = devices._repair_silent_stream("emulator-5554", attempt=1)
+        self.assertEqual(method, "force-stop+relaunch org.schabi.newpipe")
+        self.assertTrue(any("am force-stop org.schabi.newpipe" in c for c in calls))
+
     def test_focus_package_parsing(self):
         dump = ("Audio Focus stack entries (last is top of stack):\n"
                 "  source:android.os.BinderProxy@6410f4a -- pack: org.schabi.newpipe "
@@ -352,6 +392,11 @@ class TestEmulatorCommand(unittest.TestCase):
         self.assertEqual((res["display_width"], res["display_height"]), (1080, 2400))
         self.assertTrue(any("wm size 1080x2400" in c for c in calls))
         self.assertTrue(any("wm density 420" in c for c in calls))
+        with patch.object(devices, "_adb", side_effect=fake), \
+                patch.object(devices, "resolve_serial", return_value="emulator-5554"):
+            lean_res = devices.apply_guest_tweaks("emulator-5554", lean_guest=True)
+        self.assertIsNotNone(lean_res["lean_guest"])
+        self.assertTrue(any("disable-user" in c for c in calls))
 
     def test_hardware_links_enforced_in_avd_config(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -401,6 +446,7 @@ class TestApi(unittest.TestCase):
         self.assertIn("tools", sysinfo)
         self.assertIn("virtualization", sysinfo)
         self.assertEqual(sysinfo["settings"].get("audio_watchdog"), "true")
+        self.assertEqual(sysinfo["settings"].get("lean_guest"), "false")
         self.assertEqual(c.get("/").status_code, 200)
 
     def test_upload_install_launch_flow_without_device(self):

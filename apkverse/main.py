@@ -50,6 +50,7 @@ DEFAULT_SETTINGS = {
     "soft_keyboard": "true",
     "audio_backend": "auto",
     "audio_watchdog": "true",
+    "lean_guest": "false",
     "display_preset": "720p",
     "headless": "false",
 }
@@ -108,6 +109,14 @@ def _audio_watchdog(payload=None) -> bool:
     return settings().get("audio_watchdog") != "false"
 
 
+def _lean_guest(payload=None) -> bool:
+    """Lean guest mode (opt-in): disable background-heavy preinstalled
+    apps + location off, applied at boot and on device actions."""
+    if payload is not None and getattr(payload, "lean_guest", None) is not None:
+        return bool(payload.lean_guest)
+    return settings().get("lean_guest") == "true"
+
+
 def _safe_int(value, fallback):
     try:
         return int(value)
@@ -129,6 +138,8 @@ class SettingsIn(BaseModel):
     soft_keyboard: bool | None = None
     audio_backend: str | None = None
     display_preset: str | None = None
+    audio_watchdog: bool | None = None
+    lean_guest: bool | None = None
     headless: bool | None = None
 
 
@@ -150,6 +161,8 @@ class DeviceAction(BaseModel):
     soft_keyboard: bool | None = None
     display_preset: str | None = None
     audio_watchdog: bool | None = None
+    lean_guest: bool | None = None
+    enable: bool | None = None
 
 
 class EmulatorStart(BaseModel):
@@ -163,6 +176,7 @@ class EmulatorStart(BaseModel):
     display_preset: str | None = None
     soft_keyboard: bool | None = None
     audio_watchdog: bool | None = None
+    lean_guest: bool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -292,7 +306,8 @@ def install_app(app_id: int, payload: DeviceAction | None = None):
         raise HTTPException(404, "stored APK file missing on disk")
     serial = payload.serial if payload else None
     result = devices.install_apk(path, serial=serial, show_soft_keyboard=_soft_keyboard(payload),
-                                 display_preset=_display_preset(payload))
+                                 display_preset=_display_preset(payload),
+                                 lean_guest=_lean_guest(payload))
     status = f"{'OK' if result.get('ok') else 'FAIL'}: {result.get('detail') or result.get('error') or ''}"
     store.update_app(app_id, last_install_status=status[:500])
     return {"result": result, "app": store.get_app(app_id)}
@@ -308,7 +323,8 @@ def launch_app(app_id: int, payload: DeviceAction | None = None):
     serial = payload.serial if payload else None
     result = devices.launch_package(rec["package"], serial=serial,
                                     show_soft_keyboard=_soft_keyboard(payload),
-                                    display_preset=_display_preset(payload))
+                                    display_preset=_display_preset(payload),
+                                    lean_guest=_lean_guest(payload))
     if result.get("ok"):
         store.update_app(app_id, last_launched_at=time.time(),
                          launch_count=int(rec.get("launch_count") or 0) + 1)
@@ -339,12 +355,22 @@ def keyevent(payload: DeviceAction):
 def apply_tweaks(payload: DeviceAction):
     return devices.apply_guest_tweaks(serial=payload.serial,
                                       show_soft_keyboard=_soft_keyboard(payload),
-                                      display_preset=_display_preset(payload))
+                                      display_preset=_display_preset(payload),
+                                      lean_guest=_lean_guest(payload))
 
 
 @app.post("/api/device/diagnose-audio")
 def diagnose_audio(payload: DeviceAction):
     return devices.diagnose_audio(serial=payload.serial)
+
+
+@app.post("/api/device/lean-guest")
+def lean_guest(payload: DeviceAction):
+    enable = payload.enable if payload.enable is not None else _lean_guest(payload)
+    result = devices.set_lean_guest(serial=payload.serial, enable=enable)
+    # Persist the desired state: boot tweaks re-apply it every start.
+    store.set_setting("lean_guest", "true" if enable else "false")
+    return result
 
 
 @app.post("/api/device/reset-audio")
@@ -372,7 +398,8 @@ def launch_package(payload: DeviceAction):
         raise HTTPException(422, "package required")
     return devices.launch_package(payload.package, serial=payload.serial,
                                   show_soft_keyboard=_soft_keyboard(payload),
-                                  display_preset=_display_preset(payload))
+                                  display_preset=_display_preset(payload),
+                                  lean_guest=_lean_guest(payload))
 
 
 @app.post("/api/device/force-stop")
@@ -407,6 +434,7 @@ def emulator_start(payload: EmulatorStart | None = None):
         display_preset=_display_preset(payload),
         soft_keyboard=_soft_keyboard(payload),
         audio_watchdog=_audio_watchdog(payload),
+        lean_guest=_lean_guest(payload),
     )
     return {"result": result, "devices": devices.list_devices()}
 

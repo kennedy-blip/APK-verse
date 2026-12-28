@@ -91,6 +91,7 @@ function applySettingsToForm() {
   if (s.display_preset) $("#displayPreset").value = s.display_preset;
   if (s.audio_backend) $("#audioBackend").value = s.audio_backend;
   if (s.audio_watchdog !== undefined) $("#audioWatchdog").checked = !(s.audio_watchdog === false || s.audio_watchdog === "false");
+  if (s.lean_guest !== undefined) updateLeanBtn(s.lean_guest === true || s.lean_guest === "true");
   if (s.stream_url) $("#streamUrl").value = s.stream_url;
 }
 
@@ -363,6 +364,29 @@ async function diagnoseAudio() {
   } catch (err) { toast(err.message, "bad"); }
 }
 
+let leanOn = false;
+
+function updateLeanBtn(on) {
+  leanOn = !!on;
+  $("#leanGuestBtn").textContent = leanOn ? "🧹 Lean guest: ON" : "🧹 Lean guest: off";
+}
+
+async function toggleLeanGuest() {
+  try {
+    const r = await api("/api/device/lean-guest", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ serial: serial(), enable: !leanOn }),
+    });
+    if (r.lean_guest !== undefined) updateLeanBtn(r.lean_guest);
+    const failed = r.packages ? Object.values(r.packages).filter((v) => !v).length : -1;
+    toast(r.ok
+      ? (r.lean_guest ? "Lean guest ON — background bloat disabled, location off. Applies at every boot now."
+                      : "Lean guest OFF — apps restored.")
+      : `Lean guest ${r.lean_guest ? "ON" : "off"} saved${failed > 0 ? ` (${failed} apps could not be toggled)` : ""} — will apply at boot${r.error ? ": " + r.error : ""}`,
+      r.ok ? "ok" : "bad", 8000);
+  } catch (err) { toast(err.message, "bad"); }
+}
+
 async function resetAudio() {
   try {
     const r = await api("/api/device/reset-audio", {
@@ -594,6 +618,7 @@ function init() {
   $("#applyTweaksBtn").addEventListener("click", applyGuestTweaks);
   $("#diagnoseAudioBtn").addEventListener("click", diagnoseAudio);
   $("#resetAudioBtn").addEventListener("click", resetAudio);
+  $("#leanGuestBtn").addEventListener("click", toggleLeanGuest);
 
   $("#startEmuBtn").addEventListener("click", startEmulator);
   $("#stopEmuBtn").addEventListener("click", stopEmulator);

@@ -266,6 +266,109 @@ if ($sdkmanager -and (Test-Path $sdkmanager) -and $javaHome) {
         }
     }
 
+    # Optional but recommended: API 37.2 (Android 17) image. Its Linux 6.12
+    # kernel does not have the virtio-snd bug that permanently wedges
+    # playback audio on API 35/36 (pcm_writei I/O errors a few seconds
+    # into every continuous stream). Creates a second AVD "apkverse17"
+    # (fresh /data - reinstall APKs from the hub library after switching
+    # the AVD name in the hub). The API 35 AVD above is left untouched.
+    try {
+        $img17 = "system-images;android-37.2;google_apis_playstore;x86_64"
+        $img17Dir = Join-Path $sdk "system-images\android-37.2\google_apis_playstore\x86_64"
+        $img17Valid = (Test-Path "$img17Dir\build.prop") -and (Test-Path "$img17Dir\system.img")
+        if (-not $img17Valid) {
+            Write-Host "Installing API 37.2 system image (about 1-2 GB, fixes the audio wedge)..."
+            $img17Slash = $img17 -replace ';', '/'
+            try {
+                & $sdkmanager --sdk_root=$sdk $img17Slash
+                Write-Host "sdkmanager API 37.2 image (slash path) exit code: $LASTEXITCODE"
+            } catch { Warn "API 37.2 image install (slash path) hit a snag: $_" }
+            $img17Valid = (Test-Path "$img17Dir\build.prop") -and (Test-Path "$img17Dir\system.img")
+            if (-not $img17Valid) {
+                try {
+                    & $sdkmanager --sdk_root=$sdk $img17
+                    Write-Host "sdkmanager API 37.2 image (semicolon path) exit code: $LASTEXITCODE"
+                } catch { Warn "API 37.2 image install (semicolon path) hit a snag: $_" }
+                $img17Valid = (Test-Path "$img17Dir\build.prop") -and (Test-Path "$img17Dir\system.img")
+            }
+        }
+        if ($img17Valid -and -not (Test-Path "$sdk\platforms\android-37.2")) {
+            Write-Host "Installing platform package: platforms;android-37.2 ..."
+            try {
+                & $sdkmanager --sdk_root=$sdk "platforms/android-37.2"
+                Write-Host "sdkmanager platform 37.2 (slash path) exit code: $LASTEXITCODE"
+            } catch { Warn "Platform 37.2 install (slash path) hit a snag: $_" }
+            if (-not (Test-Path "$sdk\platforms\android-37.2")) {
+                try {
+                    & $sdkmanager --sdk_root=$sdk "platforms;android-37.2"
+                    Write-Host "sdkmanager platform 37.2 (semicolon path) exit code: $LASTEXITCODE"
+                } catch { Warn "Platform 37.2 install (semicolon path) hit a snag: $_" }
+            }
+        }
+        $avd17Dir = Join-Path $env:USERPROFILE ".android\avd\apkverse17.avd"
+        $avd17Cfg = Join-Path $avd17Dir "config.ini"
+        if ($img17Valid -and -not (Test-Path $avd17Cfg)) {
+            # Same lean template as the API 35 AVD (Pixel 8 profile, 720p
+            # screen kept light for a dual-core host, 4096 MB - the API 37
+            # minimum), written directly like the manual fallback above.
+            $img17Fwd = (($sdk -replace '\\','/') + "/system-images/android-37.2/google_apis_playstore/x86_64/")
+            $cfg17 = @(
+                "avd.ini.encoding=UTF-8",
+                "AvdId=apkverse17",
+                "PlayStore.enabled=true",
+                "abi.type=x86_64",
+                "avd.ini.displayname=APKverse 17",
+                "disk.dataPartition.size=12884901888",
+                "fastboot.chosenSnapshotFile=",
+                "fastboot.forceColdBoot=no",
+                "fastboot.forceFastBoot=yes",
+                "hw.accelerometer=yes",
+                "hw.audioInput=yes",
+                "hw.audioOutput=yes",
+                "hw.battery=yes",
+                "hw.camera.back=virtualscene",
+                "hw.camera.front=emulated",
+                "hw.cpu.arch=x86_64",
+                "hw.cpu.ncore=2",
+                "hw.dPad=no",
+                "hw.device.manufacturer=Google",
+                "hw.device.name=pixel_8",
+                "hw.gps=yes",
+                "hw.gpu.enabled=yes",
+                "hw.gpu.mode=auto",
+                "hw.keyboard=yes",
+                "hw.lcd.density=320",
+                "hw.mainKeys=no",
+                "hw.ramSize=4096",
+                "hw.screen.height=1600",
+                "hw.screen.width=720",
+                "hw.sensors.orientation=yes",
+                "hw.sensors.proximity=yes",
+                "hw.trackBall=no",
+                "image.sysdir.1=$img17Fwd",
+                "net.network.speed=full",
+                "net.latency=none",
+                "tag.display=Google Play",
+                "tag.id=google_apis_playstore",
+                "target=android-37.2"
+            )
+            New-Item -ItemType Directory -Force -Path $avd17Dir | Out-Null
+            $cfg17 | Set-Content $avd17Cfg -Encoding ascii
+            $ini17 = @(
+                "avd.ini.encoding=UTF-8",
+                "path=$avd17Dir",
+                "path.rel=avd\apkverse17.avd",
+                "target=android-37.2"
+            )
+            $ini17 | Set-Content (Join-Path $env:USERPROFILE ".android\avd\apkverse17.ini") -Encoding ascii
+            Write-Host "AVD 'apkverse17' (API 37.2) ready. To use it: in the hub set AVD name to apkverse17, then Start. Reinstall your APKs from the hub library (fresh phone data)."
+        } elseif ($img17Valid) {
+            Write-Host "AVD 'apkverse17' already exists."
+        } else {
+            Warn "API 37.2 image not installed - staying on the API 35 image (watchdog + lean guest still apply)."
+        }
+    } catch { Warn "API 37.2 setup hit a snag: $_" }
+
     if ((Test-Path $avdmanager) -and (Test-Path $emuExe) -and $chosenImage) {
         try {
             $avdConfig = Join-Path $env:USERPROFILE ".android\avd\apkverse.avd\config.ini"
